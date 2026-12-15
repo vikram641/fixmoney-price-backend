@@ -26,7 +26,7 @@ from db.repository import (
     get_price_history_by_normalized_name,
     get_all_tracked_products,
 )
-
+from api.relevance import filter_relevant_products
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["search"])
@@ -133,7 +133,12 @@ async def execute_concurrent_search(
         if isinstance(batch, list):
             all_products.extend(batch)
 
-    grouped_results = group_products(all_products)
+    relevant_products = filter_relevant_products(
+    query=query,
+    products=all_products
+)
+
+    grouped_results = group_products(relevant_products)
 
     save_tasks = [
         save_product_and_snapshot(
@@ -173,7 +178,11 @@ async def execute_concurrent_search(
         if len(SEARCH_CACHE) > 500:
             oldest = min(SEARCH_CACHE.keys(), key=lambda k: SEARCH_CACHE[k][0])
             SEARCH_CACHE.pop(oldest, None)
-        SEARCH_CACHE[cache_key] = (now, response)
+        if grouped_results and settings.cache_ttl_seconds > 0:
+            SEARCH_CACHE[cache_key] = (
+                time.time(),
+                response
+            )
 
     return response
 

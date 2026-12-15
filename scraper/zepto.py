@@ -1,7 +1,11 @@
+
 import json
 import logging
 import re
-from urllib.parse import quote_plus, unquote
+
+from urllib.parse import quote_plus, unquote, urljoin
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+
 from api.models import PlatformProduct
 from scraper.base import BaseScraper
 
@@ -10,123 +14,443 @@ logger = logging.getLogger(__name__)
 HOME = "https://www.zepto.com/"
 
 
-def _is_search_response(response) -> bool:
-    return "user-search-service/api/v3/search" in response.url and "/filters" not in response.url and response.status == 200
-
-
-_SLUG_RE = re.compile(r"[^a-z0-9]+")
-
-
-def _rupees(paise) -> float | None:
-    return round(float(paise) / 100, 2) if paise not in (None, "") else None
-
-
-def _slug(name: str) -> str:
-    return _SLUG_RE.sub("-", name.lower()).strip("-")
-
-
-def grid_items(payload: dict) -> list[dict]:
-    items: list[dict] = []
-    for widget in payload.get("layout") or []:
-        if widget.get("widgetId") == "PRODUCT_GRID":
-            items.extend((((widget.get("data") or {}).get("resolver") or {}).get("data") or {}).get("items") or [])
-    return items
-
-
-def parse_items(items: list[dict]) -> list[PlatformProduct]:
-    products: list[PlatformProduct] = []
-    for item in items:
-        pr = item.get("productResponse") or {}
-        product = pr.get("product") or {}
-        variant = pr.get("productVariant") or {}
-        name = product.get("name")
-        raw_price = pr.get("discountedSellingPrice")
-        if raw_price is None:
-            raw_price = pr.get("sellingPrice")
-        if raw_price is None:
-            raw_price = pr.get("mrp")
-        price = _rupees(raw_price)
-        if not name or price is None:
-            continue
-        images = variant.get("images") or []
-        path = images[0].get("path") if images and isinstance(images[0], dict) else None
-        pvid = variant.get("id")
-        products.append(
-            PlatformProduct(
-                platform="zepto",
-                name=str(name).strip(),
-                price=price,
-                mrp=_rupees(pr.get("mrp")),
-                quantity=variant.get("formattedPacksize"),
-                in_stock=not pr.get("outOfStock", False),
-                product_url=f"https://www.zepto.com/pn/{_slug(name)}/pvid/{pvid}" if pvid else None,
-                image_url=f"https://cdn.zeptonow.com/production/{path}" if path else None,
-                eta="10 mins",
-            )
-        )
-    return products
-
-
 class ZeptoScraper(BaseScraper):
+
     def __init__(self):
         super().__init__("zepto")
+
         self._located_pin: str | None = None
         self._serviceable = False
 
-    async def _cookie(self, context, name: str) -> str | None:
-        for c in await context.cookies(HOME):
-            if c["name"] == name:
-                return c["value"]
+    async def _cookie(
+        self, context, name: str
+    ) -> str | None:
+
+        for cookie in await context.cookies(HOME):
+            if cookie["name"] == name:
+                return cookie["value"]
+
         return None
 
-    async def _set_location(self, context, page, pin: str) -> bool:
-        await page.goto(HOME, wait_until="domcontentloaded", timeout=30000)
-        await page.click('[data-testid="user-address"]', timeout=20000)
-        box = page.locator('input[placeholder="Search a new address"]')
-        await box.wait_for(timeout=10000)
-        await box.press_sequentially(pin, delay=60)
-        first = page.locator('[data-testid="address-search-item"]').first
-        await first.wait_for(timeout=15000)
-        await first.click()
-        await box.wait_for(state="hidden", timeout=20000)
-        for _ in range(20):
+    async def _save_debug(self, page):
+
+        try:
+            await page.screenshot(
+                path="zepto_location_debug.png"
+            )
+
+            html = await page.content()
+
+            with open(
+                "zepto_location_debug.html",
+                "w",
+                encoding="utf-8"
+            ) as file:
+                file.write(html)
+
+            logger.info("Zepto: Debug files saved")
+
+        except Exception as exc:
+            logger.warning(
+                "Zepto: Debug capture failed: %s", exc
+            )
+
+    async def _set_location(
+        self, context, page, pin: str
+    ) -> bool:
+
+        logger.info(
+            "Zepto: Setting location for PIN %s", pin
+        )
+
+        await page.goto(
+            HOME,
+            wait_until="domcontentloaded",
+            timeout=30000
+        )
+
+        address = page.locator(
+            '[data-testid="user-address"]'
+        )
+
+        await address.wait_for(
+            state="visible",
+            timeout=15000
+        )
+
+        await address.click()
+
+        box = page.locator(
+            'input[placeholder="Search a new address"]'
+        )
+
+        await box.wait_for(
+            state="visible",
+            timeout=10000
+        )
+
+        await box.fill("")
+
+        await box.press_sequentially(
+            pin,
+            delay=150
+        )
+
+        logger.info("Zepto: PIN entered: %s", pin)
+
+        suggestions = page.locator(
+            '[data-testid="address-search-item"]'
+        )
+
+        await suggestions.first.wait_for(
+            state="visible",
+            timeout=15000
+        )
+
+        logger.info(
+            "Zepto: Address suggestions found: %s",
+            await suggestions.count()
+        )
+
+        await suggestions.first.click()
+
+        logger.info(
+            "Zepto: Address suggestion clicked"
+        )
+
+        # Updated confirmation selector
+        confirm = page.get_by_text(
+            "Confirm & Continue",
+            exact=True
+        ).first
+
+        try:
+            await confirm.wait_for(
+                state="visible",
+                timeout=20000
+            )
+
+            logger.info(
+                "Zepto: Confirmation button found"
+            )
+
+            await confirm.click(timeout=10000)
+
+            logger.info(
+                "Zepto: Confirmation button clicked"
+            )
+
+        except PlaywrightTimeoutError:
+
+            # Some location flows may finish directly
+            if await box.is_visible():
+
+                logger.warning(
+                    "Zepto: Confirmation button not detected"
+                )
+
+                await self._save_debug(page)
+
+                return False
+
+        # Wait for location selector to close
+        try:
+            await box.wait_for(
+                state="hidden",
+                timeout=15000
+            )
+
+            await confirm.wait_for(
+                state="hidden",
+                timeout=10000
+            )
+
+        except PlaywrightTimeoutError:
+
+            logger.warning(
+                "Zepto: LOCATION_SELECTION_INCOMPLETE"
+            )
+
+            await self._save_debug(page)
+
+            return False
+
+        # Check serviceability
+        for _ in range(10):
+
+            raw = await self._cookie(
+                context,
+                "serviceability"
+            )
+
+            if raw:
+                try:
+                    data = json.loads(unquote(raw))
+
+                    serviceable = bool(
+                        (
+                            data.get("primaryStore")
+                            or {}
+                        ).get("serviceable")
+                    )
+
+                    if serviceable:
+
+                        logger.info(
+                            "Zepto: Serviceability confirmed"
+                        )
+
+                        return True
+
+                except (ValueError, TypeError):
+                    pass
+
             await page.wait_for_timeout(500)
-            if await self._cookie(context, "serviceability"):
-                break
-        raw = await self._cookie(context, "serviceability")
-        serviceability = json.loads(unquote(raw)) if raw else {}
-        return bool((serviceability.get("primaryStore") or {}).get("serviceable"))
+
+        logger.warning(
+            "Zepto: Serviceability not confirmed"
+        )
+
+        await self._save_debug(page)
+
+        return False
 
     async def search(
-        self, query: str, pin: str, lat: float | None = None, lon: float | None = None
+        self,
+        query: str,
+        pin: str,
+        lat: float | None = None,
+        lon: float | None = None
     ) -> list[PlatformProduct]:
+
         async with self.lock:
+
             context = await self.get_context()
             page = await context.new_page()
+
             try:
+
+                # Block unnecessary resources
                 await page.route(
                     "**/*",
-                    lambda route: route.abort() if route.request.resource_type in ["image", "media", "font"] else route.continue_(),
+                    lambda route: (
+                        route.abort()
+                        if route.request.resource_type
+                        in ["media", "font"]
+                        else route.continue_()
+                    )
                 )
-                if self._located_pin != pin:
-                    self._serviceable = await self._set_location(context, page, pin)
-                    self._located_pin = pin
+
+                # Set location
+                if (
+                    self._located_pin != pin
+                    or not self._serviceable
+                ):
+
+                    self._serviceable = (
+                        await self._set_location(
+                            context,
+                            page,
+                            pin
+                        )
+                    )
+
+                    self._located_pin = (
+                        pin if self._serviceable else None
+                    )
+
                 if not self._serviceable:
-                    logger.info("Zepto does not serve pincode %s", pin)
+
+                    logger.warning(
+                        "Zepto: Location setup failed for %s",
+                        pin
+                    )
+
                     return []
-                async with page.expect_response(_is_search_response, timeout=30000) as first:
-                    await page.goto(f"{HOME}search?query={quote_plus(query.strip())}", wait_until="commit", timeout=30000)
-                items = grid_items(await (await first.value).json())
+
+                # Open search page
+                search_url = (
+                    f"{HOME}search?"
+                    f"query={quote_plus(query.strip())}"
+                )
+
+                logger.info(
+                    "Zepto: Searching for %s", query
+                )
+
+                await page.goto(
+                    search_url,
+                    wait_until="domcontentloaded",
+                    timeout=30000
+                )
+
+                cards = page.locator(
+                    '[data-testid="product-card"]'
+                )
+
+                login_required = page.get_by_text(
+                    "Oops! Please login to continue searching",
+                    exact=False
+                )
+
+                # Wait for products or authentication message
+                await cards.first.or_(
+                    login_required
+                ).first.wait_for(
+                    state="visible",
+                    timeout=30000
+                )
+
+                if await login_required.is_visible():
+
+                    logger.warning(
+                        "Zepto: AUTH_REQUIRED - "
+                        "Manual login needed"
+                    )
+
+                    return []
+
+                # Extract delivery time
+                eta = None
+
                 try:
-                    async with page.expect_response(_is_search_response, timeout=6000) as more:
-                        await page.mouse.wheel(0, 8000)
-                    items += grid_items(await (await more.value).json())
-                except Exception as exc:
-                    logger.debug("Zepto infinite scroll fetch failed: %s", exc)
-                return parse_items(items)
+                    eta_text = await page.locator(
+                        '[data-testid="delivery-time"]'
+                    ).first.inner_text(timeout=3000)
+
+                    eta = " ".join(eta_text.split())
+
+                except Exception:
+
+                    logger.warning(
+                        "Zepto: Delivery time unavailable"
+                    )
+
+                products = []
+
+                logger.info(
+                    "Zepto: Product cards found: %s",
+                    await cards.count()
+                )
+
+                # Extract product details
+                for card in await cards.all():
+
+                    try:
+
+                        name = await card.locator(
+                            '[data-slot-id="ProductName"]'
+                        ).inner_text(timeout=3000)
+
+                        quantity = await card.locator(
+                            '[data-slot-id="PackSize"]'
+                        ).inner_text(timeout=3000)
+
+                        price_text = await card.locator(
+                            '[data-slot-id="EdlpPrice"]'
+                        ).inner_text(timeout=3000)
+
+                        prices = re.findall(
+                            r"₹\s*([\d,]+(?:\.\d+)?)",
+                            price_text
+                        )
+
+                        if not prices:
+                            continue
+
+                        price = float(
+                            prices[0].replace(",", "")
+                        )
+
+                        mrp = (
+                            float(
+                                prices[1].replace(",", "")
+                            )
+                            if len(prices) > 1
+                            else None
+                        )
+
+                        href = await card.get_attribute(
+                            "href",
+                            timeout=3000
+                        )
+
+                        # Extract product image
+                        image_url = None
+
+                        try:
+
+                            await card.scroll_into_view_if_needed(
+                                timeout=3000
+                            )
+
+                            img = card.locator("img").first
+
+                            image_url = await img.evaluate(
+                                "(img) => img.currentSrc || img.src",
+                                timeout=3000
+                            )
+
+                            if (
+                                not image_url
+                                or "defaultPlaceholder" in image_url
+                            ):
+                                image_url = None
+
+                        except Exception:
+                            pass
+
+                        # Check stock availability
+                        stock = await card.locator(
+                            '[data-is-out-of-stock]'
+                        ).first.get_attribute(
+                            "data-is-out-of-stock",
+                            timeout=3000
+                        )
+
+                        products.append(
+                            PlatformProduct(
+                                platform="zepto",
+                                name=name.strip(),
+                                price=price,
+                                mrp=mrp,
+                                quantity=quantity.strip(),
+                                in_stock=stock == "false",
+                                product_url=(
+                                    urljoin(HOME, href)
+                                    if href else None
+                                ),
+                                image_url=image_url,
+                                eta=eta
+                            )
+                        )
+
+                    except Exception as exc:
+
+                        logger.warning(
+                            "Zepto: Product parsing failed: %s",
+                            exc
+                        )
+
+                logger.info(
+                    "Zepto: %s products extracted",
+                    len(products)
+                )
+
+                return products
+
             except Exception as exc:
+
                 self._located_pin = None
-                logger.error("Zepto search failed: %s", exc)
+                self._serviceable = False
+
+                logger.error(
+                    "Zepto search failed: %s",
+                    exc
+                )
+
                 return []
+
             finally:
+
                 await page.close()

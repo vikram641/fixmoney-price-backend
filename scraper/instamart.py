@@ -69,10 +69,10 @@ class InstamartScraper(BaseScraper):
         if lat is None or lon is None:
             return []
         async with self.lock:
-            context = await self.get_context()
+            context = await self.get_context(headless=False)
             if self._located != (lat, lon):
                 loc = json.dumps({"address": "", "lat": lat, "lng": lon, "id": "", "annotation": "", "name": ""})
-                await context.clear_cookies()
+                # await context.clear_cookies()
                 await context.add_cookies([
                     {"name": "userLocation", "value": quote(loc), "domain": ".swiggy.com", "path": "/"},
                     {"name": "lat", "value": str(lat), "domain": ".swiggy.com", "path": "/"},
@@ -95,19 +95,45 @@ class InstamartScraper(BaseScraper):
             try:
                 await page.route(
                     "**/*",
-                    lambda route: route.abort() if route.request.resource_type in ["image", "media", "font"] else route.continue_(),
+                    lambda route: route.abort() if route.request.resource_type in ["media", "font"] else route.continue_(),
                 )
-                url = f"https://www.swiggy.com/instamart/search?custom_back=true&query={quote_plus(query)}"
-                for attempt in range(2):
-                    try:
-                        async with page.expect_response(lambda r: "/api/instamart/search" in r.url and r.status == 200, timeout=18000):
-                            await page.goto(url, wait_until="commit", timeout=18000)
-                        break
-                    except Exception:
-                        if attempt:
-                            raise
-                        logger.warning("Instamart search response did not arrive, reloading once")
-                await page.wait_for_timeout(500)
+                # url = f"https://www.swiggy.com/instamart/search?custom_back=true&query={quote_plus(query)}"
+
+                url = "https://www.swiggy.com/instamart"
+                logger.info("DEBUG: Opening Instamart search")
+
+                await page.goto(
+                    url,
+                    wait_until="domcontentloaded",
+                    timeout=60000
+                )
+
+                logger.info("DEBUG: Waiting for manual login")
+
+                await page.wait_for_timeout(120000)
+
+                logger.info("DEBUG: Instamart page loaded")
+                logger.info("DEBUG: Current URL: %s", page.url)
+
+                body_text = await page.locator("body").inner_text()
+
+                logger.info("PAGE DATA:\n%s", body_text)
+
+                await page.screenshot(
+                    path="instamart_products.png",
+                    full_page=True
+                )
+
+                html = await page.content()
+
+                with open(
+                    "instamart_card.html",
+                    "w",
+                    encoding="utf-8"
+                ) as f:
+                    f.write(html)
+
+                logger.info("DEBUG: Instamart HTML saved")
             except Exception as exc:
                 self._located = None
                 logger.error("Instamart search failed: %s", exc)

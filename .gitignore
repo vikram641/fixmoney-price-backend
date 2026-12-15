@@ -1,24 +1,76 @@
+# Python virtual environments
 .venv/
 venv/
 env/
 ENV/
+
+# Python cache
 __pycache__/
 *.pyc
 *.pyo
 *.pyd
 .pytest_cache/
+
+# Frontend
 frontend/node_modules/
 frontend/dist/
+
+# Local data and databases
 data/
 *.db
 *.sqlite
 *.sqlite3
+
+# Environment variables
 .env*
+!.env.example
+
+# Secrets and certificates
 *.pem
 *.key
 *.p12
 *.pfx
 secrets/
-.DS_Store
+
+# Browser profiles and authentication sessions
+**/profiles/
+**/storage_state.json
+**/auth_state.json
 .playwright/
 .playwright-mcp/
+
+# Scraper debug files
+zepto_card.html
+zepto_products.png
+instamart_card.html
+instamart_products.png
+
+# OS files
+.DS_Store
+Thumbs.db
+
+zepto_location_debug.png
+zepto_location_debug.html
+
+# Backup files
+*.bak
+
+# Local API responses
+response_*.json
+
+# Debug files
+*_debug.png
+*_debug.html
+
+# Browser sessions
+**/profiles/
+**/storage_state.json
+**/auth_state.json
+
+# Local testing scripts
+login_zepto.py
+test_instamart.py
+
+# Temporary archives
+matching_source.zip
+

@@ -77,6 +77,7 @@ class FlipkartScraper(BaseScraper):
         client = self._get_client()
         for _ in range(2):
             r = await client.post(f"https://{self._dc}.rome.api.flipkart.com/api/4/{path}", json=body)
+            logger.info("Flipkart endpoint: %s | HTTP Status: %s",path,r.status_code)
             try:
                 data = r.json() if r.content else {}
             except Exception:
@@ -123,7 +124,14 @@ class FlipkartScraper(BaseScraper):
                         "requestContext": {"type": "BROWSE_PAGE", "ssid": "", "sqid": ""},
                     },
                 )
-                return parse_page(payload)
+                products = parse_page(payload)
+
+                logger.info(
+                    "Flipkart: %s products extracted",
+                    len(products)
+                )
+
+                return products
             except Exception as exc:
                 self._located = None
                 logger.error("Flipkart search failed: %s", exc)

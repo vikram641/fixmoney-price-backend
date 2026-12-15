@@ -1,114 +1,296 @@
 import re
+import unicodedata
+from decimal import Decimal
 from rapidfuzz import fuzz
 from api.models import PlatformProduct, GroupedProduct
 
-NOISE_WORDS: set[str] = {
-    "fresh",
-    "pouch",
-    "pack",
-    "tetra",
-    "organic",
-    "premium",
-    "original",
-    "natural",
-    "pure",
-    "classic",
-    "rich",
-    "daily",
-    "best",
-    "instant",
-    "super",
-    "regular",
-    "bottle",
-    "box",
-    "can",
-    "jar",
-    "carton",
-    "plastic",
-    "combo",
-    "offer",
-    "special",
+
+# --------------------------------------------------
+# Configuration
+# --------------------------------------------------
+
+MATCH_THRESHOLD = 90
+
+NOISE_WORDS = {
+    "offer", "special", "plastic", "the",
+    "and", "with", "of"
 }
 
-KNOWN_BRANDS: list[str] = [
-    "amul",
-    "britannia",
-    "mother dairy",
-    "nestle",
-    "parle",
-    "nandini",
-    "tata",
-    "aashirvaad",
-    "fortune",
-    "saffola",
-    "dabur",
-    "lays",
-    "doritos",
-    "haldirams",
-    "haldiram",
-    "epigamia",
-    "country delight",
-    "coca cola",
-    "pepsi",
-    "thums up",
-    "sprite",
-    "frooti",
-    "cadbury",
-    "dairy milk",
-    "kitkat",
-    "oreo",
-    "maggi",
-    "sunfeast",
-    "marico",
-    "surf excel",
-    "ariel",
-    "vim",
-    "dettol",
-    "colgate",
-    "close up",
-    "head & shoulders",
-    "pantene",
-    "dove",
-    "nivea",
-    "godrej",
-    "lizol",
-    "harpic",
-    "everest",
-    "mdh",
-    "catch",
-    "mtr",
-    "act ii",
-    "bingo",
-    "kurkure",
-    "kwality walls",
-    "havmor",
-    "vadilal",
-    "heritage",
-    "gokul",
-    "govind",
+KNOWN_BRANDS = [
+    "amul", "amulya", "britannia", "mother dairy",
+    "nestle", "parle", "nandini", "tata",
+    "aashirvaad", "fortune", "saffola", "dabur",
+    "lays", "doritos", "haldirams", "haldiram",
+    "epigamia", "country delight", "coca cola",
+    "pepsi", "thums up", "sprite", "frooti",
+    "cadbury", "dairy milk", "kitkat", "oreo",
+    "maggi", "sunfeast", "marico", "surf excel",
+    "ariel", "vim", "dettol", "colgate", "close up",
+    "head & shoulders", "pantene", "dove",
+    "nivea", "godrej", "lizol", "harpic",
+    "everest", "mdh", "catch", "mtr", "act ii",
+    "bingo", "kurkure", "kwality walls", "havmor",
+    "vadilal", "heritage", "gokul", "govind",
+    "milky mist", "smoodh", "gyan", "phab",
+    "avvatar", "desi farms", "alt co",
+    "so good", "go daily", "lets try",
+    "sunsilk", "tresemme", "loreal", "clinic plus",
+    "himalaya", "patanjali", "bisleri", "kinley",
+    "plum", "pilgrim", "livon", "parachute", "park avenue"
 ]
 
+_BRAND_PATTERNS = [
+    (brand, re.compile(r"\b" + re.escape(brand) + r"\b"))
+    for brand in sorted(KNOWN_BRANDS, key=len, reverse=True)
+]
 
-_BRAND_PATTERNS = [(brand, re.compile(r"\b" + re.escape(brand) + r"\b")) for brand in KNOWN_BRANDS]
-_MULTIPLIER_PATTERN = re.compile(r"(\d+)\s*[xX*]\s*(\d+(?:\.\d+)?)\s*(kg|g|gm|gms|l|ltr|litre|litres|ml)")
-_SINGLE_PATTERN = re.compile(r"(\d+(?:\.\d+)?)\s*(kg|g|gm|gms|l|ltr|litre|litres|ml|piece|pieces|pc|pcs)")
+UNIT_PATTERN = (
+    r"kilograms?|kg|grams?|gms?|g|"
+    r"millilitres?|milliliters?|ml|"
+    r"litres?|liters?|ltr|l|"
+    r"pieces?|pcs?|units?|nos?"
+)
+
+_MULTIPLIER_PATTERN = re.compile(
+    rf"(\d+)\s*[x\u00d7*]\s*(\d+(?:\.\d+)?)"
+    rf"\s*({UNIT_PATTERN})\b"
+)
+
+_SINGLE_PATTERN = re.compile(
+    rf"(\d+(?:\.\d+)?)\s*({UNIT_PATTERN})\b"
+)
+
+_REVERSE_MULTIPLIER = re.compile(
+    rf"(\d+(?:\.\d+)?)\s*({UNIT_PATTERN})"
+    rf"\s*[x\u00d7*]\s*(\d+)\b"
+)
 
 
-def clean_name(name: str) -> str:
-    cleaned = name.lower()
-    cleaned = re.sub(r"\(.*?\)", "", cleaned)
-    cleaned = re.sub(r"[^\w\s\.]", " ", cleaned)
-    words = cleaned.split()
-    filtered_words = [word for word in words if word not in NOISE_WORDS and not word.isdigit()]
-    return " ".join(filtered_words).strip()
+# --------------------------------------------------
+# Product attributes
+# --------------------------------------------------
+
+ATTRIBUTE_PATTERNS = {
+    "animal": {
+        "cow": r"\bcow\b",
+        "buffalo": r"\bbuffalo\b",
+        "camel": r"\bcamel\b",
+        "goat": r"\bgoat\b",
+    },
+    "milk_type": {
+        "double_toned": r"\bdouble\s+toned\b",
+        "toned": r"(?<!double )\btoned\b",
+        "full_cream": r"\bfull\s+cream\b",
+        "skimmed": r"\bskim(?:med)?\b",
+    },
+    "processing": {
+        "fresh": r"\bfresh\b",
+        "uht": r"\buht\b|\blong\s+life\b",
+        "homogenised": r"\bhomogeni[sz]ed\b",
+    },
+    "packaging": {
+        "pouch": r"\bpouch\b",
+        "tetra_pack": r"\btetra\s*pack\b",
+        "bottle": r"\bbottle\b",
+        "can": r"\bcan\b",
+        "jar": r"\bjar\b",
+        "tube": r"\btube\b",
+        "refill": r"\brefill\b",
+    },
+    "flavour": {
+        "chocolate": r"\bchocolate\b|\bkoko\b",
+        "vanilla": r"\bvanilla\b",
+        "strawberry": r"\bstrawberry\b",
+        "mango": r"\bmango\b",
+        "banana": r"\bbanana\b",
+        "badam": r"\bbadam\b|\balmond\b",
+        "elaichi": r"\belaichi\b|\bcardamom\b",
+        "kesar": r"\bkesar\b|\bsaffron\b",
+        "caramel": r"\bcaramel\b",
+        "orange": r"\borange\b",
+        "lemon": r"\blemon\b",
+    },
+    "product_type": {
+        "milkshake": r"\bmilk\s*shake\b",
+        "condensed_milk": r"\bcondensed\b",
+        "milk_powder": r"\bmilk\s*powder\b|\bwhitener\b",
+        "shampoo": r"\bshampoo\b",
+        "conditioner": r"\bconditioner\b",
+        "hair_mask": r"\bhair\s+mask\b",
+        "body_wash": r"\bbody\s+wash\b",
+        "face_wash": r"\bface\s+wash\b",
+        "toothpaste": r"\btoothpaste\b",
+        "toothbrush": r"\btoothbrush\b",
+        "cookies": r"\bcookies?\b",
+        "biscuits": r"\bbiscuits?\b",
+    },
+    "variant": {
+        "gold": r"\bgold\b",
+        "taaza": r"\btaaza\b",
+        "moti": r"\bmoti\b",
+        "calci": r"\bcalci\b",
+        "slim_trim": r"\bslim\b.*\btrim\b",
+        "lactose_free": r"\blactose\s+free\b",
+        "a2": r"\ba2\b",
+        "organic": r"\borganic\b",
+        "sugar_free": r"\bsugar\s+free\b",
+        "unsweetened": r"\bunsweetened\b",
+        "high_protein": r"\bhigh\s+protein\b",
+        "intense_repair": r"\bintense\s+repair\b",
+        "dryness_care": r"\bdryness\s+care\b",
+        "anti_dandruff": r"\b(?:anti[\s-]*dandruff|dandruff care)\b",
+        "daily_shine": r"\bdaily shine\b",
+        "hair_fall_rescue": r"\bhair\s*fall rescue\b",
+        "peptide_bond_strength": r"\bpeptide bond strength\b",
+        "baby": r"\bbaby\b",
+        "sensitive": r"\bsensitive\b",
+        "men": r"\bmen\b",
+        "combo": r"\b(?:combo|bundle|kit)\b|\b2\s*in\s*1\b",
+    },
+}
+
+
+def extract_attributes(name: str) -> dict[str, set[str]]:
+    lowered = normalize_text(name)
+    attributes = {}
+
+    for category, patterns in ATTRIBUTE_PATTERNS.items():
+        values = {
+            value
+            for value, pattern in patterns.items()
+            if re.search(pattern, lowered)
+        }
+
+        if values:
+            attributes[category] = values
+
+    return attributes
+
+
+def attributes_compatible(first: dict, second: dict) -> bool:
+    for category in first.keys() & second.keys():
+        if first[category] != second[category]:
+            return False
+
+    # Do not merge products with missing critical variants.
+    strict_categories = {
+        "animal", "milk_type", "flavour",
+        "product_type", "variant"
+    }
+
+    for category in strict_categories:
+        if first.get(category, set()) != second.get(category, set()):
+            return False
+
+    return True
+
+
+# --------------------------------------------------
+# Brand and name normalization
+# --------------------------------------------------
+
+def normalize_text(name: str) -> str:
+    name = unicodedata.normalize("NFKD", name.lower())
+    name = "".join(c for c in name if not unicodedata.combining(c))
+    name = re.sub(r"\b(?:l['\u2019]oreal|loreal)\b", "loreal", name)
+    name = re.sub(r"\blet['\u2019]s try\b", "lets try", name)
+    name = re.sub(r"\bhairfall\b", "hair fall", name)
+    return name
 
 
 def extract_brand(name: str) -> str | None:
-    lowered = name.lower()
+    lowered = normalize_text(name)
+
     for brand, pattern in _BRAND_PATTERNS:
         if pattern.search(lowered):
             return brand
+
     return None
+
+
+def clean_name(name: str) -> str:
+    cleaned = normalize_text(name)
+
+    # Remove shelf-life descriptions, not all brackets.
+    cleaned = re.sub(
+        r"\b\d+\s*days?\s*shelf\s*life\b",
+        " ",
+        cleaned
+    )
+
+    cleaned = re.sub(r"\bzero\s+cholesterol\b", " ", cleaned)
+
+    cleaned = cleaned.replace("homogenized", "homogenised")
+    cleaned = cleaned.replace("flavored", "flavoured")
+    cleaned = re.sub(r"\bslim\s*['\u2019]?n['\u2019]?\s*trim\b",
+                     "slim trim", cleaned)
+
+    cleaned = _MULTIPLIER_PATTERN.sub(" ", cleaned)
+    cleaned = _REVERSE_MULTIPLIER.sub(" ", cleaned)
+    cleaned = _SINGLE_PATTERN.sub(" ", cleaned)
+
+    cleaned = re.sub(r"[^\w\s]", " ", cleaned)
+
+    words = [
+        word for word in cleaned.split()
+        if word not in NOISE_WORDS
+    ]
+
+    return " ".join(words)
+
+
+def comparison_name(name: str) -> str:
+    cleaned = clean_name(name)
+
+    # Remove only known descriptive suffixes, not arbitrary text.
+    if re.search(r"\bshampoo\b", cleaned):
+        cleaned = re.sub(
+            r"\bfor (?:dull hair|weak hair|dry damaged hair)$",
+            "", cleaned
+        )
+
+    # Packaging is checked separately.
+    cleaned = re.sub(
+        r"\b(tetra pack|pet bottle|pouch|bottle|"
+        r"pack|carton|jar|can|fresh|homogenised)\b",
+        " ",
+        cleaned
+    )
+
+    return " ".join(cleaned.split())
+
+
+# --------------------------------------------------
+# Quantity normalization
+# --------------------------------------------------
+
+def convert_unit(value: str, unit: str) -> str:
+    amount = Decimal(value)
+
+    if unit in {"kg", "kilogram", "kilograms"}:
+        amount *= 1000
+        suffix = "g"
+
+    elif unit in {
+        "l", "ltr", "litre", "litres", "liter", "liters"
+    }:
+        amount *= 1000
+        suffix = "ml"
+
+    elif unit in {"g", "gm", "gms", "gram", "grams"}:
+        suffix = "g"
+
+    elif unit in {
+        "ml", "millilitre", "millilitres",
+        "milliliter", "milliliters"
+    }:
+        suffix = "ml"
+
+    else:
+        suffix = "pcs"
+
+    number = format(amount.normalize(), "f")
+    return f"{number}{suffix}"
 
 
 def normalize_quantity(text: str | None) -> str | None:
@@ -116,40 +298,50 @@ def normalize_quantity(text: str | None) -> str | None:
         return None
 
     lowered = text.lower().strip()
-    lowered = lowered.replace(" ", "")
 
-    multiplier_match = _MULTIPLIER_PATTERN.search(lowered)
-    if multiplier_match:
-        count = int(multiplier_match.group(1))
-        unit_val = float(multiplier_match.group(2))
-        unit = multiplier_match.group(3)
-        total = count * unit_val
-        if unit in ["kg"]:
-            return f"{round(total * 1000)}g"
-        if unit in ["l", "ltr", "litre", "litres"]:
-            return f"{round(total * 1000)}ml"
-        if unit in ["g", "gm", "gms"]:
-            return f"{round(total)}g"
-        if unit in ["ml"]:
-            return f"{round(total)}ml"
+    # Preserve mixed packs rather than silently taking the first size.
+    if "+" in lowered:
+        parts = [normalize_quantity(part) for part in lowered.split("+")]
+        if all(parts):
+            return "+".join(sorted(parts))
+        return None
+    if len(list(_SINGLE_PATTERN.finditer(lowered))) > 1:
+        return None
 
-    single_match = _SINGLE_PATTERN.search(lowered)
-    if single_match:
-        val = float(single_match.group(1))
-        unit = single_match.group(2)
-        if unit in ["kg"]:
-            return f"{round(val * 1000)}g"
-        if unit in ["l", "ltr", "litre", "litres"]:
-            return f"{round(val * 1000)}ml"
-        if unit in ["g", "gm", "gms"]:
-            return f"{round(val)}g"
-        if unit in ["ml"]:
-            return f"{round(val)}ml"
-        if unit in ["piece", "pieces", "pc", "pcs"]:
-            return f"{round(val)}pcs"
+    match = _MULTIPLIER_PATTERN.search(lowered)
 
-    return text.strip()
+    if match:
+        count, value, unit = match.groups()
+        quantity = convert_unit(value, unit)
 
+        return quantity if int(count) == 1 else f"{count}x{quantity}"
+
+    match = _REVERSE_MULTIPLIER.search(lowered)
+
+    if match:
+        value, unit, count = match.groups()
+        quantity = convert_unit(value, unit)
+
+        return quantity if int(count) == 1 else f"{count}x{quantity}"
+
+    match = _SINGLE_PATTERN.search(lowered)
+
+    if match:
+        value, unit = match.groups()
+        return convert_unit(value, unit)
+
+    return None
+
+
+def product_quantity(product: PlatformProduct) -> str | None:
+    if product.quantity:
+        return normalize_quantity(product.quantity)
+    return normalize_quantity(product.name)
+
+
+# --------------------------------------------------
+# Strict product matching
+# --------------------------------------------------
 
 def is_product_match(
     first_cleaned: str,
@@ -159,88 +351,164 @@ def is_product_match(
     second_brand: str | None,
     second_quantity: str | None,
 ) -> bool:
-    if first_brand and second_brand and first_brand != second_brand:
+
+    if first_brand != second_brand:
         return False
 
-    if first_quantity and second_quantity and first_quantity != second_quantity:
+    # Missing quantity is not safe for comparison.
+    if not first_quantity or not second_quantity:
         return False
 
-    similarity_score = fuzz.token_sort_ratio(first_cleaned, second_cleaned)
+    if first_quantity != second_quantity:
+        return False
 
-    same_brand = bool(first_brand and second_brand and first_brand == second_brand)
-    same_quantity = bool(first_quantity and second_quantity and first_quantity == second_quantity)
+    first_attributes = extract_attributes(first_cleaned)
+    second_attributes = extract_attributes(second_cleaned)
 
-    if similarity_score >= 90 and (same_brand or not first_brand or not second_brand):
+    if not attributes_compatible(
+        first_attributes,
+        second_attributes
+    ):
+        return False
+
+    first_name = comparison_name(first_cleaned)
+    second_name = comparison_name(second_cleaned)
+
+    if not first_name or not second_name:
+        return False
+
+    if first_name == second_name:
         return True
 
-    if similarity_score >= 75 and same_brand and same_quantity:
-        return True
+    # Unknown brands require an exact normalized name.
+    if not first_brand:
+        return False
 
-    if similarity_score >= 70 and same_brand:
-        return True
+    # Do not fuzzy-merge distinct shampoo formulations or bundles.
+    if "shampoo" in first_attributes.get("product_type", set()):
+        return False
+    if "+" in first_quantity or "combo" in first_attributes.get("variant", set()):
+        return False
 
-    return False
+    similarity = fuzz.token_sort_ratio(
+        first_name,
+        second_name
+    )
+
+    return similarity >= MATCH_THRESHOLD
 
 
-def build_grouped_product(normalized_name: str, products: list[PlatformProduct]) -> GroupedProduct:
-    cheapest = min(products, key=lambda item: item.price)
-    brand = extract_brand(cheapest.name) or extract_brand(products[0].name)
-    quantity = normalize_quantity(cheapest.quantity or cheapest.name) or normalize_quantity(products[0].quantity or products[0].name)
+def products_match(
+    first: PlatformProduct,
+    second: PlatformProduct
+) -> bool:
+
+    return is_product_match(
+        first.name,
+        extract_brand(first.name),
+        product_quantity(first),
+        second.name,
+        extract_brand(second.name),
+        product_quantity(second),
+    )
+
+
+# --------------------------------------------------
+# Group construction
+# --------------------------------------------------
+
+def build_grouped_product(
+    normalized_name: str,
+    products: list[PlatformProduct]
+) -> GroupedProduct:
+
+    available = [
+        product for product in products
+        if product.in_stock
+    ]
+
+    candidates = available or products
+
+    cheapest = min(
+        candidates,
+        key=lambda item: (item.price, item.platform)
+    )
 
     return GroupedProduct(
         normalized_name=normalized_name,
-        brand=brand,
-        quantity=quantity,
+        brand=extract_brand(cheapest.name),
+        quantity=product_quantity(cheapest),
         cheapest_price=cheapest.price,
         cheapest_platform=cheapest.platform,
         platforms=products,
     )
 
 
-def group_products(raw_products: list[PlatformProduct]) -> list[GroupedProduct]:
-    groups: list[dict] = []
+def group_products(
+    raw_products: list[PlatformProduct]
+) -> list[GroupedProduct]:
+
+    groups: list[list[PlatformProduct]] = []
 
     for product in raw_products:
-        cleaned = clean_name(product.name)
-        brand = extract_brand(product.name)
-        quantity = normalize_quantity(product.quantity or product.name)
 
         matched_group = None
+
         for group in groups:
-            if is_product_match(
-                group["cleaned"],
-                group["brand"],
-                group["quantity"],
-                cleaned,
-                brand,
-                quantity,
+
+            # Match against every member to prevent
+            # incorrect chain-based product grouping.
+            if any(existing.platform == product.platform and
+                   (not existing.product_url or existing.product_url != product.product_url)
+                   for existing in group):
+                continue
+            if all(
+                products_match(existing, product)
+                for existing in group
             ):
                 matched_group = group
                 break
 
-        if matched_group:
-            existing_platforms = [p.platform for p in matched_group["products"]]
-            if product.platform in existing_platforms:
-                for idx, existing in enumerate(matched_group["products"]):
-                    if existing.platform == product.platform and product.price < existing.price:
-                        matched_group["products"][idx] = product
-            else:
-                matched_group["products"].append(product)
+        if matched_group is None:
+            groups.append([product])
+            continue
+
+        existing_index = next(
+            (
+                index
+                for index, existing in enumerate(matched_group)
+                if existing.platform == product.platform
+            ),
+            None
+        )
+
+        if existing_index is None:
+            matched_group.append(product)
+
         else:
-            groups.append(
-                {
-                    "cleaned": cleaned,
-                    "brand": brand,
-                    "quantity": quantity,
-                    "primary_name": product.name,
-                    "products": [product],
-                }
+            existing = matched_group[existing_index]
+
+            # Prefer available products, then lower price.
+            existing_rank = (
+                not existing.in_stock,
+                existing.price
             )
 
-    grouped_results: list[GroupedProduct] = []
-    for group in groups:
-        grouped = build_grouped_product(group["primary_name"], group["products"])
-        grouped_results.append(grouped)
+            new_rank = (
+                not product.in_stock,
+                product.price
+            )
 
-    grouped_results.sort(key=lambda item: item.cheapest_price)
+            if new_rank < existing_rank:
+                matched_group[existing_index] = product
+
+    grouped_results = [
+        build_grouped_product(group[0].name, group)
+        for group in groups
+    ]
+
+    grouped_results.sort(
+        key=lambda item: item.cheapest_price
+    )
+
     return grouped_results
