@@ -224,9 +224,45 @@ class TestScraperParsers(unittest.TestCase):
         self.assertTrue(results[0].in_stock)
         self.assertEqual(results[0].product_url, "https://blinkit.com/prn/12345")
 
-    @unittest.skip("Legacy network parser removed; DOM fixture coverage pending")
     def test_zepto_parser(self):
-        pass
+        from playwright.async_api import async_playwright
+
+        async def run():
+            async with async_playwright() as playwright:
+                browser = await playwright.chromium.launch(headless=True)
+                try:
+                    page = await browser.new_page()
+                    await page.set_content("""
+                    <a data-testid="product-card" href="/pn/milk">
+                      <span data-slot-id="ProductName">Amul Milk</span>
+                      <span data-slot-id="PackSize">500 ml</span>
+                      <span data-slot-id="EdlpPrice">₹30 ₹35</span>
+                      <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7">
+                      <span data-is-out-of-stock="false"></span>
+                    </a>
+                    <a data-testid="product-card" href="/pn/rice">
+                      <span data-slot-id="ProductName">Rice</span>
+                      <span data-slot-id="PackSize">1 kg</span>
+                      <span data-slot-id="EdlpPrice">₹1,200</span>
+                      <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7">
+                      <span data-is-out-of-stock="true"></span>
+                    </a>
+                    """)
+                    products = await ZeptoScraper().parse_cards(page.locator('[data-testid="product-card"]'), "9 mins")
+                    self.assertEqual(len(products), 2)
+                    self.assertEqual(products[0].price, 30)
+                    self.assertEqual(products[0].mrp, 35)
+                    self.assertEqual(products[0].quantity, "500 ml")
+                    self.assertEqual(products[0].product_url, "https://www.zepto.com/pn/milk")
+                    self.assertTrue(products[0].in_stock)
+                    self.assertTrue(products[0].image_url)
+                    self.assertEqual(products[0].eta, "9 mins")
+                    self.assertEqual(products[1].price, 1200)
+                    self.assertIsNone(products[1].mrp)
+                    self.assertFalse(products[1].in_stock)
+                finally:
+                    await browser.close()
+        asyncio.run(run())
 
     def test_instamart_parser(self):
         payload = {
@@ -345,6 +381,41 @@ class TestScraperLocking(unittest.IsolatedAsyncioTestCase):
         async with scraper.lock:
             context = await asyncio.wait_for(scraper.get_context(), timeout=1)
         self.assertIs(context, scraper._context)
+
+
+class TestPlatformStatuses(unittest.IsolatedAsyncioTestCase):
+    async def test_platform_outcomes(self):
+        from unittest.mock import AsyncMock, patch
+        from api.search import run_single_scraper, SCRAPERS
+        from scraper.zepto import ZeptoAuthRequired
+
+        product = PlatformProduct(platform="zepto", name="Milk", price=30)
+        with patch("api.search._is_platform_enabled", return_value=True):
+            for outcome, expected in [
+                ([product], "SUCCESS"),
+                ([], "EMPTY_OR_UNAVAILABLE"),
+                (ZeptoAuthRequired(), "AUTH_REQUIRED"),
+                (TimeoutError(), "TIMEOUT"),
+                (RuntimeError(), "ERROR"),
+            ]:
+                mock = AsyncMock()
+                if isinstance(outcome, Exception):
+                    mock.side_effect = outcome
+                else:
+                    mock.return_value = outcome
+                with patch.object(SCRAPERS["zepto"], "search", mock):
+                    products, status = await run_single_scraper("zepto", "Milk", "122001", None, None)
+                    self.assertEqual(status.status, expected)
+                    self.assertEqual(status.product_count, len(products))
+
+    async def test_disabled_and_unknown(self):
+        from unittest.mock import patch
+        from api.search import run_single_scraper
+        with patch("api.search._is_platform_enabled", return_value=False):
+            for platform, expected in [("zepto", "DISABLED"), ("invalid", "UNKNOWN_PLATFORM")]:
+                products, status = await run_single_scraper(platform, "Milk", "122001", None, None)
+                self.assertEqual(products, [])
+                self.assertEqual(status.status, expected)
 
 
 class TestDatabaseRepository(unittest.IsolatedAsyncioTestCase):
