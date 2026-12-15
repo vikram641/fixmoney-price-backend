@@ -49,15 +49,22 @@ CATEGORY_PATTERNS = {
     "flour": r"\bflour\b",
     "oil": r"\boil\b",
     "soap": r"\bsoap\b",
+    "potato": r"\bpotato\b",
+    "onion": r"\bonion\b",
+    "processed_vegetable": r"\b(?:chips?|crisps?|powder|paratha|rings|bites|fries|mashed|flakes|snacks?)\b",
+    "condensed_milk": r"\bcondensed milk\b",
+    "flavoured_milk": r"\b(?:flavou?red milk|milk drink|flavou?red beverage)\b",
 }
 
 CATEGORY_CONFLICTS = {
+    "potato": {"processed_vegetable"},
+    "onion": {"processed_vegetable"},
     "shampoo": {
         "conditioner", "body_wash",
         "face_wash", "soap"
     },
     "milk": {
-        "milkshake", "milk_powder",
+        "milkshake", "milk_powder", "condensed_milk", "flavoured_milk",
         "biscuit", "cookie", "coffee",
         "yogurt", "butter", "cheese",
         "paneer", "shampoo", "body_wash"
