@@ -17,7 +17,7 @@ NOISE_WORDS = {
 }
 
 KNOWN_BRANDS = [
-    "amul", "amulya", "britannia", "mother dairy",
+    "india gate", "amul", "amulya", "britannia", "mother dairy",
     "nestle", "parle", "nandini", "tata",
     "aashirvaad", "fortune", "saffola", "dabur",
     "lays", "doritos", "haldirams", "haldiram",
@@ -195,6 +195,9 @@ def normalize_text(name: str) -> str:
     name = re.sub(r"\b(?:l['\u2019]oreal|loreal)\b", "loreal", name)
     name = re.sub(r"\blet['\u2019]s try\b", "lets try", name)
     name = re.sub(r"\bhairfall\b", "hair fall", name)
+    name = re.sub(r"\brozzana\b", "rozana", name)
+    name = re.sub(r"\bsambhar\b", "sambar", name)
+    name = re.sub(r"\borganically grown\b", "organic", name)
     return name
 
 
@@ -249,6 +252,9 @@ def comparison_name(name: str) -> str:
             "", cleaned
         )
 
+    if re.search(r"\b(?:potato|onion)\b", cleaned):
+        cleaned = re.sub(r"\b(?:aloo|hari pyaz|sirka pyaz|pyaz)\b", "", cleaned)
+
     # Packaging is checked separately.
     cleaned = re.sub(
         r"\b(tetra pack|pet bottle|pouch|bottle|"
@@ -298,6 +304,18 @@ def normalize_quantity(text: str | None) -> str | None:
         return None
 
     lowered = text.lower().strip()
+
+    # Preserve variable weights without treating the upper bound as exact.
+    range_match = re.fullmatch(rf"(\d+(?:\.\d+)?)\s*({UNIT_PATTERN})?\s*[-–—]\s*(\d+(?:\.\d+)?)\s*({UNIT_PATTERN})", lowered)
+    if range_match:
+        low, low_unit, high, high_unit = range_match.groups()
+        a = convert_unit(low, low_unit or high_unit)
+        b = convert_unit(high, high_unit)
+        if re.sub(r"[\d.]", "", a) != re.sub(r"[\d.]", "", b):
+            return None
+        if Decimal(re.sub(r"[^\d.]", "", a)) > Decimal(re.sub(r"[^\d.]", "", b)):
+            return None
+        return f"{a}-{b}"
 
     # Preserve mixed packs rather than silently taking the first size.
     if "+" in lowered:
