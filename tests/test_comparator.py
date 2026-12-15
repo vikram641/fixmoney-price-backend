@@ -11,6 +11,8 @@ from api.matching import (
     normalize_quantity,
     is_product_match,
     group_products,
+    products_match,
+    product_quantity,
 )
 from api.geo import geocode_pin
 from scraper.blinkit import parse_snippets
@@ -52,6 +54,24 @@ class TestMatching(unittest.TestCase):
         self.assertEqual(normalize_quantity("4 * 250 ml"), "4x250ml")
         self.assertEqual(normalize_quantity("2x1kg"), "2x1000g")
         self.assertEqual(normalize_quantity("2 x 1 L"), "2x1000ml")
+
+    def test_parle_g_aliases(self):
+        a = PlatformProduct(platform="blinkit", name="Parle-G Glucose Biscuit", quantity="250g", price=30)
+        b = PlatformProduct(platform="zepto", name="Parle G Original Gluco Biscuits", quantity="250g", price=30)
+        gold = PlatformProduct(platform="flipkart", name="Parle-G Gold Glucose Biscuit", quantity="250g", price=35)
+        self.assertTrue(products_match(a, b))
+        self.assertFalse(products_match(a, gold))
+
+    def test_quantity_conflict(self):
+        a = PlatformProduct(platform="blinkit", name="Milk 450ml", quantity="400ml", price=30)
+        self.assertIsNone(product_quantity(a))
+
+    def test_rice_variants(self):
+        a = PlatformProduct(platform="blinkit", name="India Gate Feast Rozana Basmati Rice", quantity="1kg", price=120)
+        b = PlatformProduct(platform="zepto", name="India Gate Feast Rozzana Basmati Rice", quantity="1000g", price=119)
+        other = PlatformProduct(platform="flipkart", name="India Gate Everyday Basmati Rice", quantity="1kg", price=100)
+        self.assertTrue(products_match(a, b))
+        self.assertFalse(products_match(a, other))
 
     def test_variable_weight(self):
         for raw, expected in [("450-550g", "450g-550g"), ("0.95-1.05kg", "950g-1050g"), ("900g - 1kg", "900g-1000g")]:
