@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, HTTPException, Query
 from pymongo.errors import PyMongoError
 from db.mongo import database, snapshot_key
+from db.cache import read_snapshot, write_snapshot
 
 router = APIRouter(prefix="/v1/products", tags=["catalog"])
 
@@ -18,20 +19,29 @@ async def catalog_search(
     if db is None:
         raise HTTPException(503, "Catalog database not configured")
     key = snapshot_key(query, pin, lat, lon, platforms)
-    try:
-        doc = await db.search_snapshots.find_one({"_id": key})
-    except PyMongoError:
-        raise HTTPException(503, "Catalog database unavailable")
+    doc = await read_snapshot(key)
+    source = "redis" if doc is not None else "mongodb"
+    if doc is None:
+        try:
+            doc = await db.search_snapshots.find_one({"_id": key})
+        except PyMongoError:
+            raise HTTPException(503, "Catalog database unavailable")
+        if doc is not None:
+            observed = doc["observed_at"]
+            if observed.tzinfo is None:
+                observed = observed.replace(tzinfo=timezone.utc)
+            doc = {"response": doc["response"], "observed_at": observed.isoformat()}
+            await write_snapshot(key, doc)
     if doc is None:
         return {"query": query, "pin": pin, "total_groups": 0,
                 "results": [], "platform_statuses": [], "cached": False,
                 "source": "mongodb", "status": "NOT_COLLECTED",
                 "observed_at": None, "stale": None}
-    observed = doc["observed_at"]
+    observed = datetime.fromisoformat(doc["observed_at"])
     if observed.tzinfo is None:
         observed = observed.replace(tzinfo=timezone.utc)
     age = max(0, (datetime.now(timezone.utc) - observed).total_seconds())
     return {**doc["response"], "query": query, "cached": True,
-            "source": "mongodb", "status": "AVAILABLE",
+            "source": source, "status": "AVAILABLE",
             "observed_at": observed.isoformat(), "age_seconds": int(age),
             "stale": age > 900}
