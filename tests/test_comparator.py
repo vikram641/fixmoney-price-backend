@@ -383,6 +383,36 @@ class TestScraperLocking(unittest.IsolatedAsyncioTestCase):
         self.assertIs(context, scraper._context)
 
 
+class TestMatchingV5(unittest.TestCase):
+    def test_rice_descriptive_alias(self):
+        from api.matching import products_match
+        a = PlatformProduct(platform="blinkit", name="India Gate Everyday Basmati Rice (Medium Grain)", quantity="1 kg", price=100)
+        b = PlatformProduct(platform="zepto", name="India Gate Everyday Basmati Rice | Fluffy Medium Grains", quantity="1 kg", price=100)
+        self.assertTrue(products_match(a, b))
+        self.assertFalse(products_match(a, b.model_copy(update={"name": "India Gate Feast Rozana Basmati Rice (Medium Grain)"})))
+
+    def test_parle_variant_alias(self):
+        from api.matching import products_match
+        for variant in ("Gold", "Royale"):
+            a = PlatformProduct(platform="blinkit", name=f"Parle-G {variant} Biscuit", quantity="250 g", price=30)
+            b = PlatformProduct(platform="zepto", name=f"Parle-G {variant}", quantity="250 g", price=30)
+            self.assertTrue(products_match(a, b))
+            self.assertFalse(products_match(a, b.model_copy(update={"name": "Parle-G Glucose Biscuit"})))
+
+    def test_embedded_weight_range(self):
+        from api.matching import normalize_quantity
+        self.assertEqual(normalize_quantity("Baby Potato 450-550g"), "450g-550g")
+
+    def test_stable_listing_identity(self):
+        from api.matching import stable_listing_id
+        a = PlatformProduct(platform="flipkart", name="Rice", price=100, product_url="https://www.flipkart.com/rice/p/item?pid=ABC")
+        b = a.model_copy(update={"price": 110, "product_url": "https://www.flipkart.com/new-rice/p/item?pid=ABC&tracking=1"})
+        self.assertIsNotNone(stable_listing_id(a))
+        self.assertEqual(stable_listing_id(a), stable_listing_id(b))
+        self.assertNotEqual(stable_listing_id(a), stable_listing_id(b.model_copy(update={"product_url": "https://www.flipkart.com/rice/p/item?pid=XYZ"})))
+        self.assertIsNone(stable_listing_id(a.model_copy(update={"product_url": None})))
+
+
 class TestPlatformStatuses(unittest.IsolatedAsyncioTestCase):
     async def test_platform_outcomes(self):
         from unittest.mock import AsyncMock, patch
