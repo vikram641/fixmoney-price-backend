@@ -15,6 +15,7 @@ from api.alerts import router as alerts_router, run_alerts_check_cycle
 from api.geo import geocode_pin, reverse_geocode
 from db.repository import init_database
 from db.mongo import init_mongo, close_mongo
+from db.cache import close_cache
 
 logging.basicConfig(
     level=logging.INFO,
@@ -40,7 +41,10 @@ async def lifespan(app: FastAPI):
                 pass
             await close_all_scrapers()
     finally:
-        await close_mongo()
+        try:
+            await close_mongo()
+        finally:
+            await close_cache()
 
 
 app = FastAPI(
