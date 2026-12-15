@@ -28,6 +28,7 @@ class PlatformProduct(BaseModel):
     image_url: str | None = None
     eta: str | None = None
     unit_pricing: UnitPricing | None = None
+    listing_id: str | None = None
 
 
 class GroupedProduct(BaseModel):
