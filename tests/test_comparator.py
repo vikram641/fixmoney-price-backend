@@ -13,6 +13,7 @@ from api.matching import (
     group_products,
     products_match,
     product_quantity,
+    calculate_unit_pricing,
 )
 from api.geo import geocode_pin
 from scraper.blinkit import parse_snippets
@@ -72,6 +73,43 @@ class TestMatching(unittest.TestCase):
         other = PlatformProduct(platform="flipkart", name="India Gate Everyday Basmati Rice", quantity="1kg", price=100)
         self.assertTrue(products_match(a, b))
         self.assertFalse(products_match(a, other))
+
+    def test_unit_pricing(self):
+        for quantity, price, unit, expected in [
+            ("500g", 65, "kg", 130),
+            ("2x250ml", 60, "litre", 120),
+            ("6pcs", 30, "piece", 5),
+        ]:
+            p = PlatformProduct(platform="zepto", name="Test", quantity=quantity, price=price)
+            result = calculate_unit_pricing(p)
+            self.assertEqual(result.unit, unit)
+            self.assertEqual(result.minimum, expected)
+            self.assertEqual(result.maximum, expected)
+            self.assertFalse(result.estimated)
+
+    def test_variable_unit_pricing(self):
+        p = PlatformProduct(platform="zepto", name="Potato", quantity="450-550g", price=20)
+        result = calculate_unit_pricing(p)
+        self.assertEqual(result.minimum, 36.36)
+        self.assertEqual(result.maximum, 44.44)
+        self.assertTrue(result.estimated)
+
+    def test_invalid_unit_pricing(self):
+        for quantity in ["0g", "340ml+120ml", None]:
+            p = PlatformProduct(platform="zepto", name="Test", quantity=quantity, price=20)
+            self.assertIsNone(calculate_unit_pricing(p))
+
+    def test_stock_availability(self):
+        a = PlatformProduct(platform="blinkit", name="Amul Milk", quantity="500ml", price=20, in_stock=False)
+        b = PlatformProduct(platform="zepto", name="Amul Milk", quantity="500ml", price=30)
+        group = group_products([a, b])[0]
+        self.assertTrue(group.available)
+        self.assertEqual(group.cheapest_available_price, 30)
+        self.assertEqual(group.cheapest_available_platform, "zepto")
+        unavailable = group_products([a])[0]
+        self.assertFalse(unavailable.available)
+        self.assertIsNone(unavailable.cheapest_available_price)
+        self.assertIsNone(unavailable.cheapest_available_platform)
 
     def test_variable_weight(self):
         for raw, expected in [("450-550g", "450g-550g"), ("0.95-1.05kg", "950g-1050g"), ("900g - 1kg", "900g-1000g")]:
