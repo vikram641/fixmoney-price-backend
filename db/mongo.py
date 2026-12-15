@@ -3,6 +3,7 @@ import hashlib
 import json
 from pymongo import AsyncMongoClient, DESCENDING
 from api.config import settings
+from db.cache import invalidate_snapshot
 
 _client = None
 
@@ -67,3 +68,4 @@ async def save_snapshot(response, lat, lon, platforms):
                       "lat": lat, "lon": lon, "platforms": sorted(set(platforms)),
                       "observed_at": observed, "response": response.model_dump(mode="json")}},
             upsert=True)
+        await invalidate_snapshot(key)
