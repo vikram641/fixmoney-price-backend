@@ -14,6 +14,10 @@ logger = logging.getLogger(__name__)
 HOME = "https://www.zepto.com/"
 
 
+class ZeptoAuthRequired(Exception):
+    pass
+
+
 class ZeptoScraper(BaseScraper):
 
     def __init__(self):
@@ -308,7 +312,7 @@ class ZeptoScraper(BaseScraper):
                         "Manual login needed"
                     )
 
-                    return []
+                    raise ZeptoAuthRequired("Manual login needed")
 
                 # Extract delivery time
                 eta = None
@@ -439,6 +443,14 @@ class ZeptoScraper(BaseScraper):
 
                 return products
 
+            except ZeptoAuthRequired:
+                raise
+
+            except PlaywrightTimeoutError as exc:
+                self._located_pin = None
+                self._serviceable = False
+                raise TimeoutError('Zepto browser timeout') from exc
+
             except Exception as exc:
 
                 self._located_pin = None
@@ -449,7 +461,7 @@ class ZeptoScraper(BaseScraper):
                     exc
                 )
 
-                return []
+                raise
 
             finally:
 
