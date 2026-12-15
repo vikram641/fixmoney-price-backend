@@ -219,6 +219,109 @@ class ZeptoScraper(BaseScraper):
 
         return False
 
+    async def parse_cards(self, cards, eta=None) -> list[PlatformProduct]:
+        products = []
+        # Extract product details
+        for card in await cards.all():
+
+            try:
+
+                name = await card.locator(
+                    '[data-slot-id="ProductName"]'
+                ).inner_text(timeout=3000)
+
+                quantity = await card.locator(
+                    '[data-slot-id="PackSize"]'
+                ).inner_text(timeout=3000)
+
+                price_text = await card.locator(
+                    '[data-slot-id="EdlpPrice"]'
+                ).inner_text(timeout=3000)
+
+                prices = re.findall(
+                    r"₹\s*([\d,]+(?:\.\d+)?)",
+                    price_text
+                )
+
+                if not prices:
+                    continue
+
+                price = float(
+                    prices[0].replace(",", "")
+                )
+
+                mrp = (
+                    float(
+                        prices[1].replace(",", "")
+                    )
+                    if len(prices) > 1
+                    else None
+                )
+
+                href = await card.get_attribute(
+                    "href",
+                    timeout=3000
+                )
+
+                # Extract product image
+                image_url = None
+
+                try:
+
+                    await card.scroll_into_view_if_needed(
+                        timeout=3000
+                    )
+
+                    img = card.locator("img").first
+
+                    image_url = await img.evaluate(
+                        "(img) => img.currentSrc || img.src",
+                        timeout=3000
+                    )
+
+                    if (
+                        not image_url
+                        or "defaultPlaceholder" in image_url
+                    ):
+                        image_url = None
+
+                except Exception:
+                    pass
+
+                # Check stock availability
+                stock = await card.locator(
+                    '[data-is-out-of-stock]'
+                ).first.get_attribute(
+                    "data-is-out-of-stock",
+                    timeout=3000
+                )
+
+                products.append(
+                    PlatformProduct(
+                        platform="zepto",
+                        name=name.strip(),
+                        price=price,
+                        mrp=mrp,
+                        quantity=quantity.strip(),
+                        in_stock=stock == "false",
+                        product_url=(
+                            urljoin(HOME, href)
+                            if href else None
+                        ),
+                        image_url=image_url,
+                        eta=eta
+                    )
+                )
+
+            except Exception as exc:
+
+                logger.warning(
+                    "Zepto: Product parsing failed: %s",
+                    exc
+                )
+
+        return products
+
     async def search(
         self,
         query: str,
@@ -337,104 +440,7 @@ class ZeptoScraper(BaseScraper):
                     await cards.count()
                 )
 
-                # Extract product details
-                for card in await cards.all():
-
-                    try:
-
-                        name = await card.locator(
-                            '[data-slot-id="ProductName"]'
-                        ).inner_text(timeout=3000)
-
-                        quantity = await card.locator(
-                            '[data-slot-id="PackSize"]'
-                        ).inner_text(timeout=3000)
-
-                        price_text = await card.locator(
-                            '[data-slot-id="EdlpPrice"]'
-                        ).inner_text(timeout=3000)
-
-                        prices = re.findall(
-                            r"₹\s*([\d,]+(?:\.\d+)?)",
-                            price_text
-                        )
-
-                        if not prices:
-                            continue
-
-                        price = float(
-                            prices[0].replace(",", "")
-                        )
-
-                        mrp = (
-                            float(
-                                prices[1].replace(",", "")
-                            )
-                            if len(prices) > 1
-                            else None
-                        )
-
-                        href = await card.get_attribute(
-                            "href",
-                            timeout=3000
-                        )
-
-                        # Extract product image
-                        image_url = None
-
-                        try:
-
-                            await card.scroll_into_view_if_needed(
-                                timeout=3000
-                            )
-
-                            img = card.locator("img").first
-
-                            image_url = await img.evaluate(
-                                "(img) => img.currentSrc || img.src",
-                                timeout=3000
-                            )
-
-                            if (
-                                not image_url
-                                or "defaultPlaceholder" in image_url
-                            ):
-                                image_url = None
-
-                        except Exception:
-                            pass
-
-                        # Check stock availability
-                        stock = await card.locator(
-                            '[data-is-out-of-stock]'
-                        ).first.get_attribute(
-                            "data-is-out-of-stock",
-                            timeout=3000
-                        )
-
-                        products.append(
-                            PlatformProduct(
-                                platform="zepto",
-                                name=name.strip(),
-                                price=price,
-                                mrp=mrp,
-                                quantity=quantity.strip(),
-                                in_stock=stock == "false",
-                                product_url=(
-                                    urljoin(HOME, href)
-                                    if href else None
-                                ),
-                                image_url=image_url,
-                                eta=eta
-                            )
-                        )
-
-                    except Exception as exc:
-
-                        logger.warning(
-                            "Zepto: Product parsing failed: %s",
-                            exc
-                        )
+                products = await self.parse_cards(cards, eta)
 
                 logger.info(
                     "Zepto: %s products extracted",
