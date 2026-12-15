@@ -2,7 +2,8 @@ import re
 import unicodedata
 from decimal import Decimal
 from rapidfuzz import fuzz
-from api.models import PlatformProduct, GroupedProduct
+from api.models import PlatformProduct, GroupedProduct, UnitPricing
+from math import isfinite
 
 
 # --------------------------------------------------
@@ -448,11 +449,29 @@ def products_match(
 # Group construction
 # --------------------------------------------------
 
+def calculate_unit_pricing(product: PlatformProduct) -> UnitPricing | None:
+    quantity = product_quantity(product)
+    if not quantity or not isfinite(product.price) or product.price < 0:
+        return None
+    match = re.fullmatch(r'(?:(\d+)x)?(\d+(?:\.\d+)?)(g|ml|pcs)(?:-(\d+(?:\.\d+)?)\3)?', quantity)
+    if not match:
+        return None
+    count, low, unit, high = match.groups()
+    low_amount = Decimal(low) * int(count or 1)
+    high_amount = Decimal(high or low) * int(count or 1)
+    if low_amount <= 0 or high_amount < low_amount:
+        return None
+    scale = 1 if unit == 'pcs' else 1000
+    price = Decimal(str(product.price)) * scale
+    return UnitPricing(unit={'g': 'kg', 'ml': 'litre', 'pcs': 'piece'}[unit], minimum=round(float(price / high_amount), 2), maximum=round(float(price / low_amount), 2), estimated=high is not None)
+
+
 def build_grouped_product(
     normalized_name: str,
     products: list[PlatformProduct]
 ) -> GroupedProduct:
 
+    products = [p.model_copy(update={'unit_pricing': calculate_unit_pricing(p)}) for p in products]
     available = [
         product for product in products
         if product.in_stock
@@ -472,6 +491,9 @@ def build_grouped_product(
         cheapest_price=cheapest.price,
         cheapest_platform=cheapest.platform,
         platforms=products,
+        available=bool(available),
+        cheapest_available_price=cheapest.price if available else None,
+        cheapest_available_platform=cheapest.platform if available else None,
     )
 
 
@@ -539,7 +561,7 @@ def group_products(
     ]
 
     grouped_results.sort(
-        key=lambda item: item.cheapest_price
+        key=lambda item: (not item.available, item.cheapest_price)
     )
 
     return grouped_results
