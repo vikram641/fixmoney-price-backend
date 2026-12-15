@@ -13,6 +13,7 @@ from api.search import router as search_router, close_all_scrapers
 from api.alerts import router as alerts_router, run_alerts_check_cycle
 from api.geo import geocode_pin, reverse_geocode
 from db.repository import init_database
+from db.mongo import init_mongo, close_mongo
 
 logging.basicConfig(
     level=logging.INFO,
@@ -25,14 +26,20 @@ logger = logging.getLogger("api")
 async def lifespan(app: FastAPI):
     init_dirs()
     await init_database()
-    alert_task = asyncio.create_task(run_alerts_check_cycle())
-    yield
-    alert_task.cancel()
     try:
-        await alert_task
-    except asyncio.CancelledError:
-        pass
-    await close_all_scrapers()
+        await init_mongo()
+        alert_task = asyncio.create_task(run_alerts_check_cycle())
+        try:
+            yield
+        finally:
+            alert_task.cancel()
+            try:
+                await alert_task
+            except asyncio.CancelledError:
+                pass
+            await close_all_scrapers()
+    finally:
+        await close_mongo()
 
 
 app = FastAPI(
