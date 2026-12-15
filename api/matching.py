@@ -198,6 +198,11 @@ def normalize_text(name: str) -> str:
     name = re.sub(r"\brozzana\b", "rozana", name)
     name = re.sub(r"\bsambhar\b", "sambar", name)
     name = re.sub(r"\borganically grown\b", "organic", name)
+    if re.search(r"\bparle[\s-]+g\b", name):
+        name = re.sub(r"\bparle[\s-]+g\b", "parle g", name)
+        name = re.sub(r"\bgluco\b", "glucose", name)
+        name = re.sub(r"\b(?:cookies?|biscuits?)\b", "biscuit", name)
+        name = re.sub(r"\boriginal\b", "", name)
     return name
 
 
@@ -352,9 +357,13 @@ def normalize_quantity(text: str | None) -> str | None:
 
 
 def product_quantity(product: PlatformProduct) -> str | None:
+    title_quantity = normalize_quantity(product.name)
     if product.quantity:
-        return normalize_quantity(product.quantity)
-    return normalize_quantity(product.name)
+        declared = normalize_quantity(product.quantity)
+        if declared and title_quantity and declared != title_quantity:
+            return None
+        return declared
+    return title_quantity
 
 
 # --------------------------------------------------
@@ -397,6 +406,10 @@ def is_product_match(
 
     if first_name == second_name:
         return True
+
+    # Rice variants and Parle-G formulations require exact canonical names.
+    if first_brand == "india gate" or re.search(r"\bparle g\b", first_name):
+        return False
 
     # Unknown brands require an exact normalized name.
     if not first_brand:
