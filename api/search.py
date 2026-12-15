@@ -8,6 +8,7 @@ from api.models import (
     SearchRequest,
     SearchResponse,
     PlatformProduct,
+    PlatformStatus,
     PriceHistoryResponse,
     PriceHistoryItem,
     TrackedProductsResponse,
@@ -16,7 +17,7 @@ from api.models import (
 from api.matching import group_products
 from api.geo import geocode_pin
 from scraper.blinkit import BlinkitScraper
-from scraper.zepto import ZeptoScraper
+from scraper.zepto import ZeptoScraper, ZeptoAuthRequired
 from scraper.instamart import InstamartScraper
 from scraper.flipkart import FlipkartScraper
 from scraper.bigbasket import BigBasketScraper
@@ -50,23 +51,30 @@ async def close_all_scrapers() -> None:
 
 async def run_single_scraper(
     scraper_name: str, query: str, pin: str, lat: float | None, lon: float | None
-) -> list[PlatformProduct]:
+) -> tuple[list[PlatformProduct], PlatformStatus]:
+    started = time.monotonic()
+    products = []
     scraper = SCRAPERS.get(scraper_name)
     if not scraper:
-        return []
-
-    try:
-        results = await asyncio.wait_for(
-            scraper.search(query=query, pin=pin, lat=lat, lon=lon),
-            timeout=settings.scraper_timeout_seconds,
-        )
-        return results
-    except asyncio.TimeoutError:
-        logger.warning("Scraper %s timed out after %ss", scraper_name, settings.scraper_timeout_seconds)
-        return []
-    except Exception as exc:
-        logger.error("Scraper %s failed: %s", scraper_name, exc)
-        return []
+        status = "UNKNOWN_PLATFORM"
+    elif not _is_platform_enabled(scraper_name):
+        status = "DISABLED"
+    else:
+        try:
+            products = await asyncio.wait_for(
+                scraper.search(query=query, pin=pin, lat=lat, lon=lon),
+                timeout=settings.scraper_timeout_seconds,
+            )
+            status = "SUCCESS" if products else "EMPTY_OR_UNAVAILABLE"
+        except ZeptoAuthRequired:
+            status = "AUTH_REQUIRED"
+        except asyncio.TimeoutError:
+            status = "TIMEOUT"
+        except Exception:
+            logger.exception("Scraper %s failed", scraper_name)
+            status = "ERROR"
+    return products, PlatformStatus(platform=scraper_name, status=status,
+        product_count=len(products), elapsed_ms=int((time.monotonic() - started) * 1000))
 
 
 async def resolve_lat_lon(pin: str, lat: float | None, lon: float | None) -> tuple[float, float]:
@@ -101,37 +109,30 @@ async def execute_concurrent_search(
 ) -> SearchResponse:
     lat, lon = await resolve_lat_lon(pin, lat, lon)
     normalized_query = query.strip().lower()
-    cache_key = f"{normalized_query}:{pin}:{lat}:{lon}:{sorted(platforms) if platforms else 'all'}"
+    cache_key = f"{normalized_query}:{pin}:{lat}:{lon}:{sorted(set(platforms)) if platforms is not None else 'all'}"
 
     now = time.time()
     async with _cache_lock:
         if cache_key in SEARCH_CACHE:
             cached_time, cached_response = SEARCH_CACHE[cache_key]
             if now - cached_time < settings.cache_ttl_seconds:
-                return SearchResponse(
-                    query=cached_response.query,
-                    pin=cached_response.pin,
-                    total_groups=cached_response.total_groups,
-                    cached=True,
-                    results=cached_response.results,
-                )
+                return cached_response.model_copy(update={'cached': True, 'query': query})
             del SEARCH_CACHE[cache_key]
 
-    selected_platforms = (
-        [p for p in platforms if p in SCRAPERS and _is_platform_enabled(p)] if platforms else [p for p in SCRAPERS.keys() if _is_platform_enabled(p)]
-    )
+    selected_platforms = list(dict.fromkeys(platforms if platforms is not None else SCRAPERS.keys()))
 
     tasks = [
         run_single_scraper(platform, query, pin, lat, lon)
         for platform in selected_platforms
     ]
 
-    scraped_batches = await asyncio.gather(*tasks, return_exceptions=True)
+    scraped_batches = await asyncio.gather(*tasks)
 
     all_products: list[PlatformProduct] = []
-    for batch in scraped_batches:
-        if isinstance(batch, list):
-            all_products.extend(batch)
+    platform_statuses = []
+    for batch, status in scraped_batches:
+        all_products.extend(batch)
+        platform_statuses.append(status)
 
     relevant_products = filter_relevant_products(
     query=query,
@@ -166,6 +167,7 @@ async def execute_concurrent_search(
         total_groups=len(grouped_results),
         cached=False,
         results=grouped_results,
+        platform_statuses=platform_statuses,
     )
 
     serialized_results = json.dumps([g.model_dump() for g in grouped_results])
@@ -175,10 +177,10 @@ async def execute_concurrent_search(
         expired = [k for k, (t, _) in SEARCH_CACHE.items() if now - t >= settings.cache_ttl_seconds]
         for k in expired:
             SEARCH_CACHE.pop(k, None)
-        if len(SEARCH_CACHE) > 500:
+        if len(SEARCH_CACHE) >= 500:
             oldest = min(SEARCH_CACHE.keys(), key=lambda k: SEARCH_CACHE[k][0])
             SEARCH_CACHE.pop(oldest, None)
-        if grouped_results and settings.cache_ttl_seconds > 0:
+        if grouped_results and settings.cache_ttl_seconds > 0 and all(s.status in {'SUCCESS', 'DISABLED'} for s in platform_statuses):
             SEARCH_CACHE[cache_key] = (
                 time.time(),
                 response
