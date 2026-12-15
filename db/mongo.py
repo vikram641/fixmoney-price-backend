@@ -1,0 +1,69 @@
+from datetime import datetime, timezone
+import hashlib
+import json
+from pymongo import AsyncMongoClient, DESCENDING
+from api.config import settings
+
+_client = None
+
+
+def database():
+    global _client
+    if not settings.mongodb_uri:
+        return None
+    if _client is None:
+        _client = AsyncMongoClient(settings.mongodb_uri, serverSelectionTimeoutMS=5000)
+    return _client[settings.mongodb_database]
+
+
+async def init_mongo():
+    db = database()
+    if db is None:
+        return
+    await db.command("ping")
+    await db.search_snapshots.create_index([("pin", 1), ("query_key", 1), ("observed_at", DESCENDING)])
+    await db.platform_listings.create_index([("platform", 1)])
+    await db.latest_prices.create_index([("listing_id", 1), ("pin", 1)])
+
+
+async def close_mongo():
+    global _client
+    if _client is not None:
+        await _client.close()
+        _client = None
+
+
+def snapshot_key(query, pin, lat, lon, platforms):
+    payload = [query.strip().casefold(), pin, lat, lon, sorted(set(platforms))]
+    return hashlib.sha256(json.dumps(payload).encode()).hexdigest()
+
+
+async def save_snapshot(response, lat, lon, platforms):
+    db = database()
+    if db is None:
+        return
+    observed = datetime.now(timezone.utc)
+    key = snapshot_key(response.query, response.pin, lat, lon, platforms)
+    for group in response.results:
+        for product in group.platforms:
+            if not product.listing_id:
+                continue
+            listing = product.model_dump()
+            for field in ("price", "mrp", "in_stock", "eta", "unit_pricing"):
+                listing.pop(field, None)
+            await db.platform_listings.update_one(
+                {"_id": product.listing_id}, {"$set": listing}, upsert=True)
+            price_key = snapshot_key(product.listing_id, response.pin, lat, lon, [])
+            await db.latest_prices.update_one(
+                {"_id": price_key},
+                {"$set": {"listing_id": product.listing_id, "pin": response.pin,
+                          "lat": lat, "lon": lon, "observed_at": observed,
+                          "price": product.price, "mrp": product.mrp,
+                          "in_stock": product.in_stock, "eta": product.eta}}, upsert=True)
+    if response.results and all(s.status in {"SUCCESS", "DISABLED"} for s in response.platform_statuses):
+        await db.search_snapshots.update_one(
+            {"_id": key},
+            {"$set": {"query_key": response.query.strip().casefold(), "pin": response.pin,
+                      "lat": lat, "lon": lon, "platforms": sorted(set(platforms)),
+                      "observed_at": observed, "response": response.model_dump(mode="json")}},
+            upsert=True)
