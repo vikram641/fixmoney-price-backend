@@ -28,6 +28,7 @@ from db.repository import (
     get_all_tracked_products,
 )
 from api.relevance import filter_relevant_products
+from db.mongo import save_snapshot
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["search"])
@@ -169,6 +170,11 @@ async def execute_concurrent_search(
         results=grouped_results,
         platform_statuses=platform_statuses,
     )
+
+    try:
+        await save_snapshot(response, lat, lon, selected_platforms)
+    except Exception:
+        logger.error("MongoDB snapshot write failed")
 
     serialized_results = json.dumps([g.model_dump() for g in grouped_results])
     await save_search_record(query=query, pin=pin, results_json=serialized_results)
