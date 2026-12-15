@@ -18,6 +18,9 @@ class Settings(BaseSettings):
     data_dir: Path = Path("data")
     database_url: str = "sqlite+aiosqlite:///data/comparator.db"
 
+    mongodb_uri: str | None = None
+    mongodb_database: str = "fixmoney"
+
     alert_check_interval_seconds: int = 900
     cache_ttl_seconds: int = 300
     scraper_timeout_seconds: int = 45
