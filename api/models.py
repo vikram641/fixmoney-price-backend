@@ -1,3 +1,4 @@
+from typing import Literal
 from pydantic import BaseModel, Field
 
 
@@ -41,12 +42,20 @@ class GroupedProduct(BaseModel):
     cheapest_available_platform: str | None = None
 
 
+class PlatformStatus(BaseModel):
+    platform: str
+    status: Literal['SUCCESS', 'EMPTY_OR_UNAVAILABLE', 'TIMEOUT', 'AUTH_REQUIRED', 'ERROR', 'DISABLED', 'UNKNOWN_PLATFORM']
+    product_count: int = 0
+    elapsed_ms: int = 0
+
+
 class SearchResponse(BaseModel):
     query: str
     pin: str
     total_groups: int
     cached: bool = False
     results: list[GroupedProduct]
+    platform_statuses: list[PlatformStatus] = Field(default_factory=list)
 
 
 class PriceHistoryItem(BaseModel):
