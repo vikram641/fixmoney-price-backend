@@ -9,3 +9,4 @@ curl_cffi>=0.17.1,<1.0.0
 sqlalchemy[asyncio]>=2.1.10,<3.0.0
 aiosqlite>=0.22.1,<1.0.0
 pymongo[srv]>=4.13,<5
+redis>=5,<8
