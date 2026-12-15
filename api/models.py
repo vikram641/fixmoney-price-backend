@@ -9,6 +9,13 @@ class SearchRequest(BaseModel):
     platforms: list[str] | None = Field(default=None)
 
 
+class UnitPricing(BaseModel):
+    unit: str
+    minimum: float
+    maximum: float
+    estimated: bool = False
+
+
 class PlatformProduct(BaseModel):
     platform: str
     name: str
@@ -19,6 +26,7 @@ class PlatformProduct(BaseModel):
     product_url: str | None = None
     image_url: str | None = None
     eta: str | None = None
+    unit_pricing: UnitPricing | None = None
 
 
 class GroupedProduct(BaseModel):
@@ -28,6 +36,9 @@ class GroupedProduct(BaseModel):
     cheapest_price: float
     cheapest_platform: str
     platforms: list[PlatformProduct]
+    available: bool = True
+    cheapest_available_price: float | None = None
+    cheapest_available_platform: str | None = None
 
 
 class SearchResponse(BaseModel):
