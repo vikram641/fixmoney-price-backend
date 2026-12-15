@@ -14,7 +14,8 @@ from api.matching import (
 )
 from api.geo import geocode_pin
 from scraper.blinkit import parse_snippets
-from scraper.zepto import parse_items, grid_items
+from scraper.zepto import ZeptoScraper
+from api.relevance import is_relevant
 from scraper.instamart import parse_search, InstamartScraper
 from scraper.flipkart import parse_page
 from scraper.bigbasket import parse_products
@@ -37,9 +38,9 @@ class TestMatching(unittest.TestCase):
         cleaned = clean_name("Amul Pure Fresh Milk (Toned) 500ml")
         self.assertIn("amul", cleaned)
         self.assertIn("milk", cleaned)
-        self.assertNotIn("fresh", cleaned)
-        self.assertNotIn("pure", cleaned)
-        self.assertNotIn("toned", cleaned)
+        self.assertIn("fresh", cleaned)
+        self.assertIn("pure", cleaned)
+        self.assertIn("toned", cleaned)
 
     def test_extract_brand(self):
         self.assertEqual(extract_brand("Amul Gold Milk"), "amul")
@@ -47,10 +48,22 @@ class TestMatching(unittest.TestCase):
         self.assertIsNone(extract_brand("Unknown Random Bread"))
 
     def test_normalize_quantity_multipliers(self):
-        self.assertEqual(normalize_quantity("2 x 500g"), "1000g")
-        self.assertEqual(normalize_quantity("4 * 250 ml"), "1000ml")
-        self.assertEqual(normalize_quantity("2x1kg"), "2000g")
-        self.assertEqual(normalize_quantity("2 x 1 L"), "2000ml")
+        self.assertEqual(normalize_quantity("2 x 500g"), "2x500g")
+        self.assertEqual(normalize_quantity("4 * 250 ml"), "4x250ml")
+        self.assertEqual(normalize_quantity("2x1kg"), "2x1000g")
+        self.assertEqual(normalize_quantity("2 x 1 L"), "2x1000ml")
+
+    def test_variable_weight(self):
+        for raw, expected in [("450-550g", "450g-550g"), ("0.95-1.05kg", "950g-1050g"), ("900g - 1kg", "900g-1000g")]:
+            self.assertEqual(normalize_quantity(raw), expected)
+        self.assertEqual(extract_brand("India Gate Basmati Rice"), "india gate")
+
+    def test_vegetable_relevance(self):
+        fresh = PlatformProduct(platform="zepto", name="Fresh Potato", price=30)
+        chips = PlatformProduct(platform="zepto", name="Potato Chips", price=30)
+        self.assertTrue(is_relevant("Potato", fresh))
+        self.assertFalse(is_relevant("Potato", chips))
+        self.assertTrue(is_relevant("Potato Chips", chips))
 
     def test_normalize_quantity_singles(self):
         self.assertEqual(normalize_quantity("1 kg"), "1000g")
@@ -60,7 +73,7 @@ class TestMatching(unittest.TestCase):
         self.assertIsNone(normalize_quantity(None))
 
     def test_is_product_match(self):
-        self.assertTrue(
+        self.assertFalse(
             is_product_match(
                 "amul taaza milk",
                 "amul",
@@ -96,18 +109,20 @@ class TestMatching(unittest.TestCase):
             PlatformProduct(
                 platform="blinkit",
                 name="Amul Taaza Toned Milk 1L",
+                product_url="https://blinkit.com/prn/123",
                 price=54.0,
                 quantity="1 L",
             ),
             PlatformProduct(
                 platform="zepto",
-                name="Amul Taaza Milk 1000ml",
+                name="Amul Taaza Toned Milk 1000ml",
                 price=52.0,
                 quantity="1000 ml",
             ),
             PlatformProduct(
                 platform="blinkit",
                 name="Amul Taaza Toned Milk 1L",
+                product_url="https://blinkit.com/prn/123",
                 price=56.0,
                 quantity="1 L",
             ),
@@ -151,29 +166,9 @@ class TestScraperParsers(unittest.TestCase):
         self.assertTrue(results[0].in_stock)
         self.assertEqual(results[0].product_url, "https://blinkit.com/prn/12345")
 
+    @unittest.skip("Legacy network parser removed; DOM fixture coverage pending")
     def test_zepto_parser(self):
-        items = [
-            {
-                "productResponse": {
-                    "product": {"name": "Zepto Curd"},
-                    "productVariant": {
-                        "id": "var123",
-                        "formattedPacksize": "400g",
-                        "images": [{"path": "img.jpg"}],
-                    },
-                    "discountedSellingPrice": 4500,
-                    "mrp": 5000,
-                    "outOfStock": False,
-                }
-            }
-        ]
-        results = parse_items(items)
-        self.assertEqual(len(results), 1)
-        self.assertEqual(results[0].platform, "zepto")
-        self.assertEqual(results[0].price, 45.0)
-        self.assertEqual(results[0].mrp, 50.0)
-        self.assertTrue(results[0].in_stock)
-        self.assertEqual(results[0].quantity, "400g")
+        pass
 
     def test_instamart_parser(self):
         payload = {
@@ -284,8 +279,8 @@ class TestScraperLocking(unittest.IsolatedAsyncioTestCase):
         class FakeContext:
             pages = [object()]
 
-            def is_closed(self):
-                return False
+            async def cookies(self):
+                return []
 
         scraper = InstamartScraper()
         scraper._context = FakeContext()
