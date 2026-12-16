@@ -30,6 +30,7 @@ from db.repository import (
 from api.relevance import filter_relevant_products
 from db.mongo import save_snapshot, database, snapshot_key
 from datetime import datetime, timezone
+from api.platform_health import cooling_down, record_health
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["search"])
@@ -119,7 +120,17 @@ async def execute_concurrent_search(
 
 async def _limited_scraper(platform, query, pin, lat, lon):
     async with _platform_slots:
-        return await run_single_scraper(platform, query, pin, lat, lon)
+        try:
+            if await cooling_down(platform, pin, lat, lon):
+                return [], PlatformStatus(platform=platform, status="ERROR", product_count=0, elapsed_ms=0)
+        except Exception:
+            logger.exception("Platform health read failed")
+        products, status = await run_single_scraper(platform, query, pin, lat, lon)
+        try:
+            await record_health(status, pin, lat, lon)
+        except Exception:
+            logger.exception("Platform health write failed")
+        return products, status
 
 
 async def _execute_search(
