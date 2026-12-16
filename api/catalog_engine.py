@@ -1,0 +1,40 @@
+import re
+from datetime import datetime, timezone
+from api.models import PlatformProduct
+from api.matching import group_products
+
+
+def tokens(value):
+    return re.findall(r"[^\W_]+", value.casefold(), flags=re.UNICODE)
+
+
+def matches(query, listing):
+    haystack = set(tokens(" ".join(str(listing.get(k) or "")
+                                  for k in ("name", "quantity", "brand"))))
+    wanted = tokens(query)
+    return bool(wanted) and all(word in haystack for word in wanted)
+
+
+async def search_listings(db, query, pin, lat, lon, platforms):
+    # Bound the candidate scan; this is a small-catalog MVP, not full-text search.
+    pipeline = [
+        {"$match": {"pin": pin, "lat": lat, "lon": lon}},
+        {"$sort": {"observed_at": -1}},
+        {"$limit": 2000},
+        {"$lookup": {"from": "platform_listings", "localField": "listing_id",
+                     "foreignField": "_id", "as": "listing"}},
+        {"$unwind": "$listing"},
+        {"$match": {"listing.platform": {"$in": platforms}}},
+    ]
+    products, times = [], []
+    async for row in await db.latest_prices.aggregate(pipeline):
+        listing = row["listing"]
+        if not matches(query, listing):
+            continue
+        products.append(PlatformProduct.model_validate({**listing, **row}))
+        observed = row["observed_at"]
+        times.append(observed.replace(tzinfo=timezone.utc) if observed.tzinfo is None else observed)
+        if len(products) >= 300:
+            break
+    groups = group_products(products)
+    return groups, min(times) if times else None
