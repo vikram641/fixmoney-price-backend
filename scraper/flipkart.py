@@ -125,6 +125,12 @@ class FlipkartScraper(BaseScraper):
                     },
                 )
                 products = parse_page(payload)
+                if not products:
+                    response = payload.get('RESPONSE') or {}
+                    meta = response.get('pageMeta') or {}
+                    redirect = meta.get('redirectionObject') or {}
+                    slots = response.get('slots') or []
+                    logger.warning('Flipkart empty diagnostics: root_keys=%s response_keys=%s redirect_status=%s slots=%s widget_data_keys=%s', list(payload), list(response), redirect.get('statusCode'), len(slots), [list(((slot.get('widget') or {}).get('data') or {})) for slot in slots[:10]])
 
                 logger.info(
                     "Flipkart: %s products extracted",
