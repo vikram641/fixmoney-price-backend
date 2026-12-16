@@ -7,6 +7,7 @@ from api.cities import location_status
 from api.search import execute_concurrent_search
 from db.mongo import database
 from api.load_control import worker_config, can_collect, retry_delay
+from api.discovery import discover_once
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +100,8 @@ async def run_refresh_cycle():
                     if asyncio.get_running_loop().time() - last_refresh >= config.refresh_interval_seconds:
                         await refresh_once(config)
                         last_refresh = asyncio.get_running_loop().time()
+                    if settings.collection_enabled and await can_collect(config):
+                        await discover_once(db)
         except Exception:
             logger.exception("Refresh cycle failed")
         await asyncio.sleep(delay)
