@@ -43,6 +43,8 @@ SCRAPERS = {
 
 SEARCH_CACHE: dict[str, tuple[float, SearchResponse]] = {}
 _cache_lock = asyncio.Lock()
+_search_lock = asyncio.Lock()
+_platform_slots = asyncio.Semaphore(3)
 
 
 async def close_all_scrapers() -> None:
@@ -109,6 +111,23 @@ async def execute_concurrent_search(
     platforms: list[str] | None = None,
     force_refresh: bool = False,
 ) -> SearchResponse:
+    async with _search_lock:
+        return await _execute_search(query, pin, lat, lon, platforms, force_refresh)
+
+
+async def _limited_scraper(platform, query, pin, lat, lon):
+    async with _platform_slots:
+        return await run_single_scraper(platform, query, pin, lat, lon)
+
+
+async def _execute_search(
+    query: str,
+    pin: str,
+    lat: float | None = None,
+    lon: float | None = None,
+    platforms: list[str] | None = None,
+    force_refresh: bool = False,
+) -> SearchResponse:
     lat, lon = await resolve_lat_lon(pin, lat, lon)
     normalized_query = query.strip().lower()
     cache_key = f"{normalized_query}:{pin}:{lat}:{lon}:{sorted(set(platforms)) if platforms is not None else 'all'}"
@@ -124,7 +143,7 @@ async def execute_concurrent_search(
     selected_platforms = list(dict.fromkeys(platforms if platforms is not None else SCRAPERS.keys()))
 
     tasks = [
-        run_single_scraper(platform, query, pin, lat, lon)
+        _limited_scraper(platform, query, pin, lat, lon)
         for platform in selected_platforms
     ]
 
@@ -175,7 +194,7 @@ async def execute_concurrent_search(
     try:
         await save_snapshot(response, lat, lon, selected_platforms)
     except Exception:
-        logger.error("MongoDB snapshot write failed")
+        logger.exception("MongoDB snapshot write failed")
 
     serialized_results = json.dumps([g.model_dump() for g in grouped_results])
     await save_search_record(query=query, pin=pin, results_json=serialized_results)
