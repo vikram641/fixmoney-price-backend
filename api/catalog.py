@@ -45,3 +45,24 @@ async def catalog_search(
             "source": source, "status": "AVAILABLE",
             "observed_at": observed.isoformat(), "age_seconds": int(age),
             "stale": age > 900}
+
+
+@router.get("/{listing_id}/history")
+async def listing_history(
+    listing_id: str,
+    pin: str = Query(pattern=r"^[0-9]{6}$"),
+    lat: float = Query(ge=-90, le=90),
+    lon: float = Query(ge=-180, le=180),
+    limit: int = Query(default=100, ge=1, le=500),
+):
+    db = database()
+    if db is None:
+        raise HTTPException(503, "Catalog database not configured")
+    key = snapshot_key(listing_id, pin, lat, lon, [])
+    try:
+        rows = await db.price_history.find(
+            {"location_listing_id": key}, {"_id": 0}
+        ).sort("observed_at", -1).limit(limit).to_list(length=limit)
+    except PyMongoError:
+        raise HTTPException(503, "Catalog database unavailable")
+    return {"listing_id": listing_id, "pin": pin, "history": rows}
