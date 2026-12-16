@@ -3,7 +3,7 @@ from fastapi import APIRouter, HTTPException, Query
 from pymongo.errors import PyMongoError
 from db.mongo import database, snapshot_key
 from db.cache import read_snapshot, write_snapshot
-from api.catalog_engine import search_listings
+from api.catalog_engine import search_listings, FRESHNESS_SECONDS
 from api.config import settings
 from api.cities import location_status
 from fastapi import Header
@@ -67,11 +67,16 @@ async def catalog_search(
     if observed.tzinfo is None:
         observed = observed.replace(tzinfo=timezone.utc)
     age = max(0, (datetime.now(timezone.utc) - observed).total_seconds())
+    if age > FRESHNESS_SECONDS:
+        return {**doc["response"], "query": query, "cached": True,
+                "source": source, "status": "STALE_AVAILABLE",
+                "observed_at": observed.isoformat(), "age_seconds": int(age),
+                "stale": True, "comparison_available": False}
     statuses = doc["response"].get("platform_statuses", [])
     complete = doc.get("complete", all(s["status"] in {"SUCCESS", "DISABLED"} for s in statuses))
     return {**doc["response"], "query": query, "cached": True,
             "source": source, "status": "AVAILABLE" if complete else "PARTIAL_AVAILABLE",
-            "complete": complete,
+            "complete": complete, "comparison_available": True,
             "failed_platforms": [s["platform"] for s in statuses if s["status"] not in {"SUCCESS", "DISABLED"}],
             "observed_at": observed.isoformat(), "age_seconds": int(age),
             "stale": age > 900}
