@@ -28,7 +28,8 @@ from db.repository import (
     get_all_tracked_products,
 )
 from api.relevance import filter_relevant_products
-from db.mongo import save_snapshot
+from db.mongo import save_snapshot, database, snapshot_key
+from datetime import datetime, timezone
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["search"])
@@ -110,9 +111,10 @@ async def execute_concurrent_search(
     lon: float | None = None,
     platforms: list[str] | None = None,
     force_refresh: bool = False,
+    retry_partial: bool = False,
 ) -> SearchResponse:
     async with _search_lock:
-        return await _execute_search(query, pin, lat, lon, platforms, force_refresh)
+        return await _execute_search(query, pin, lat, lon, platforms, force_refresh, retry_partial)
 
 
 async def _limited_scraper(platform, query, pin, lat, lon):
@@ -127,6 +129,7 @@ async def _execute_search(
     lon: float | None = None,
     platforms: list[str] | None = None,
     force_refresh: bool = False,
+    retry_partial: bool = False,
 ) -> SearchResponse:
     lat, lon = await resolve_lat_lon(pin, lat, lon)
     normalized_query = query.strip().lower()
@@ -142,15 +145,35 @@ async def _execute_search(
 
     selected_platforms = list(dict.fromkeys(platforms if platforms is not None else SCRAPERS.keys()))
 
+    retained_products = []
+    retained_statuses = []
+    retained_times = {}
+    db = database() if retry_partial else None
+    if db is not None:
+        previous = await db.search_snapshots.find_one({"_id": snapshot_key(query, pin, lat, lon, selected_platforms), "complete": False})
+        if previous:
+            old = SearchResponse.model_validate(previous["response"])
+            times = previous.get("platform_observed_at", {})
+            for status in old.platform_statuses:
+                stamp = times.get(status.platform, previous["observed_at"])
+                if stamp.tzinfo is None:
+                    stamp = stamp.replace(tzinfo=timezone.utc)
+                age = (datetime.now(timezone.utc) - stamp).total_seconds()
+                if status.status == "SUCCESS" and 0 <= age < 600 and _is_platform_enabled(status.platform):
+                    retained_statuses.append(status)
+                    retained_times[status.platform] = stamp
+            retained = set(retained_times)
+            retained_products = [p for g in old.results for p in g.platforms if p.platform in retained]
+
     tasks = [
         _limited_scraper(platform, query, pin, lat, lon)
-        for platform in selected_platforms
+        for platform in selected_platforms if platform not in retained_times
     ]
 
     scraped_batches = await asyncio.gather(*tasks)
 
-    all_products: list[PlatformProduct] = []
-    platform_statuses = []
+    all_products: list[PlatformProduct] = list(retained_products)
+    platform_statuses = list(retained_statuses)
     for batch, status in scraped_batches:
         all_products.extend(batch)
         platform_statuses.append(status)
@@ -177,7 +200,7 @@ async def _execute_search(
             in_stock=product.in_stock,
         )
         for group in grouped_results
-        for product in group.platforms
+        for product in group.platforms if product.platform not in retained_times
     ]
     if save_tasks:
         await asyncio.gather(*save_tasks, return_exceptions=True)
@@ -192,7 +215,7 @@ async def _execute_search(
     )
 
     try:
-        await save_snapshot(response, lat, lon, selected_platforms)
+        await save_snapshot(response, lat, lon, selected_platforms, retained_times=retained_times)
     except Exception:
         logger.exception("MongoDB snapshot write failed")
 
