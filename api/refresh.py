@@ -22,9 +22,11 @@ async def refresh_once():
         "$or": [{"refresh_attempted_at": {"$exists": False}},
                 {"refresh_attempted_at": {"$lte": cutoff}}],
     }).sort("observed_at", 1).limit(limit).to_list(length=limit)
+    logger.info("Refresh cycle: %s eligible snapshots", len(docs))
     for doc in docs:
         access = await location_status(db, doc['pin'], doc['lat'], doc['lon'], doc['platforms'])
         if not access['service_available']:
+            logger.info('Refresh skipped: %s %s', doc['query_key'], access['status'])
             continue
         claimed = await db.search_snapshots.update_one(
             {"_id": doc["_id"], "$or": [
@@ -38,7 +40,7 @@ async def refresh_once():
                 query=doc["query_key"], pin=doc["pin"],
                 lat=doc["lat"], lon=doc["lon"],
                 platforms=doc["platforms"], force_refresh=True)
-            logger.info("Scheduled refresh: %s groups", result.total_groups)
+            logger.info("Scheduled refresh: %s groups; platforms=%s", result.total_groups, [s.model_dump() for s in result.platform_statuses])
         except Exception:
             logger.exception("Scheduled refresh failed")
         await asyncio.sleep(5)
@@ -51,15 +53,17 @@ async def collect_once():
     if db is None:
         return
     now = datetime.now(timezone.utc)
+    await db.collection_queue.update_many({"status": "RUNNING", "attempts": {"$gte": 3}, "next_attempt": {"$lte": now}}, {"$set": {"status": "FAILED"}})
     from pymongo import ReturnDocument
     job = await db.collection_queue.find_one_and_update(
         {"status": {"$in": ["PENDING", "RUNNING"]}, "next_attempt": {"$lte": now},
          "attempts": {"$lt": 3}},
         {"$set": {"status": "RUNNING", "next_attempt": now + timedelta(minutes=30)},
          "$inc": {"attempts": 1}},
-        sort=[("next_attempt", 1)], return_document=ReturnDocument.AFTER)
+        sort=[("priority", -1), ("next_attempt", 1)], return_document=ReturnDocument.AFTER)
     if not job:
         return
+    logger.info("Collection started: %s attempt %s", job["_id"], job["attempts"])
     access = await location_status(db, job['pin'], job['lat'], job['lon'], job['platforms'])
     if not access['service_available']:
         await db.collection_queue.update_one({'_id': job['_id']}, {'$set': {'status': 'PENDING'}, '$inc': {'attempts': -1}})
@@ -73,6 +77,7 @@ async def collect_once():
         logger.exception("Collection failed")
         status = "FAILED" if job["attempts"] >= 3 else "PENDING"
     await db.collection_queue.update_one({"_id": job["_id"]}, {"$set": {"status": status}})
+    logger.info("Collection finished: %s %s", job["_id"], status)
 
 
 async def run_refresh_cycle():
