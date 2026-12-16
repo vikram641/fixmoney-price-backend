@@ -42,6 +42,11 @@ def snapshot_key(query, pin, lat, lon, platforms):
     return hashlib.sha256(json.dumps(payload).encode()).hexdigest()
 
 
+def price_changed(previous, current):
+    return previous is None or any(previous.get(field) != current[field]
+        for field in ('price', 'mrp', 'in_stock'))
+
+
 async def save_snapshot(response, lat, lon, platforms):
     db = database()
     if db is None:
@@ -58,17 +63,22 @@ async def save_snapshot(response, lat, lon, platforms):
             await db.platform_listings.update_one(
                 {"_id": product.listing_id}, {"$set": listing}, upsert=True)
             price_key = snapshot_key(product.listing_id, response.pin, lat, lon, [])
-            await db.price_history.insert_one({
+            observation = {
                 "location_listing_id": price_key, "listing_id": product.listing_id,
                 "pin": response.pin, "lat": lat, "lon": lon,
                 "observed_at": observed, "price": product.price,
                 "mrp": product.mrp, "in_stock": product.in_stock,
                 "platform": product.platform,
-            })
+            }
+            previous = await db.price_history.find_one(
+                {"location_listing_id": price_key}, sort=[("observed_at", DESCENDING)])
+            if price_changed(previous, observation):
+                await db.price_history.insert_one(observation)
             await db.latest_prices.update_one(
                 {"_id": price_key},
                 {"$set": {"listing_id": product.listing_id, "pin": response.pin,
                           "lat": lat, "lon": lon, "observed_at": observed,
+                          "last_checked_at": observed,
                           "price": product.price, "mrp": product.mrp,
                           "in_stock": product.in_stock, "eta": product.eta}}, upsert=True)
     if response.results and all(s.status in {"SUCCESS", "DISABLED"} for s in response.platform_statuses):
