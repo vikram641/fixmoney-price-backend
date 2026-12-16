@@ -22,6 +22,9 @@ class Settings(BaseSettings):
     mongodb_database: str = "fixmoney"
     redis_url: str | None = None
     redis_catalog_ttl_seconds: int = 60
+    refresh_enabled: bool = False
+    refresh_interval_seconds: int = 1800
+    refresh_batch_size: int = 3
 
     alert_check_interval_seconds: int = 900
     cache_ttl_seconds: int = 300
