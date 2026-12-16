@@ -13,7 +13,7 @@ def database():
     if not settings.mongodb_uri:
         return None
     if _client is None:
-        _client = AsyncMongoClient(settings.mongodb_uri, serverSelectionTimeoutMS=5000)
+        _client = AsyncMongoClient(settings.mongodb_uri, serverSelectionTimeoutMS=30000)
     return _client[settings.mongodb_database]
 
 
