@@ -6,17 +6,18 @@ from api.config import settings
 from api.cities import location_status
 from api.search import execute_concurrent_search
 from db.mongo import database
+from api.load_control import worker_config, can_collect, retry_delay
 
 logger = logging.getLogger(__name__)
 
 
-async def refresh_once():
+async def refresh_once(config=None):
     db = database()
     if db is None:
         return
-    cutoff = datetime.now(timezone.utc) - timedelta(
-        seconds=max(900, settings.refresh_interval_seconds))
-    limit = max(1, min(10, settings.refresh_batch_size))
+    config = config or await worker_config(db, settings.refresh_interval_seconds, settings.refresh_batch_size)
+    cutoff = datetime.now(timezone.utc) - timedelta(seconds=config.refresh_interval_seconds)
+    limit = config.refresh_batch_size
     docs = await db.search_snapshots.find({
         "observed_at": {"$lte": cutoff},
         "$or": [{"refresh_attempted_at": {"$exists": False}},
@@ -24,6 +25,10 @@ async def refresh_once():
     }).sort("observed_at", 1).limit(limit).to_list(length=limit)
     logger.info("Refresh cycle: %s eligible snapshots", len(docs))
     for doc in docs:
+        if not await can_collect(config):
+            break
+        if settings.collection_enabled and await db.collection_queue.find_one({'status': 'PENDING', 'next_attempt': {'$lte': datetime.now(timezone.utc)}}):
+            break
         access = await location_status(db, doc['pin'], doc['lat'], doc['lon'], doc['platforms'])
         if not access['service_available']:
             logger.info('Refresh skipped: %s %s', doc['query_key'], access['status'])
@@ -76,18 +81,24 @@ async def collect_once():
     except Exception:
         logger.exception("Collection failed")
         status = "FAILED" if job["attempts"] >= 3 else "PENDING"
-    await db.collection_queue.update_one({"_id": job["_id"]}, {"$set": {"status": status}})
+    await db.collection_queue.update_one({"_id": job["_id"]}, {"$set": {"status": status, "next_attempt": datetime.now(timezone.utc) + timedelta(seconds=retry_delay(job["attempts"]))}})
     logger.info("Collection finished: %s %s", job["_id"], status)
 
 
 async def run_refresh_cycle():
     last_refresh = float("-inf")
     while True:
+        delay = 30
         try:
-            await collect_once()
-            if asyncio.get_running_loop().time() - last_refresh >= max(900, settings.refresh_interval_seconds):
-                await refresh_once()
-                last_refresh = asyncio.get_running_loop().time()
+            db = database()
+            if db is not None:
+                config = await worker_config(db, settings.refresh_interval_seconds, settings.refresh_batch_size)
+                delay = config.poll_seconds
+                if await can_collect(config):
+                    await collect_once()
+                    if asyncio.get_running_loop().time() - last_refresh >= config.refresh_interval_seconds:
+                        await refresh_once(config)
+                        last_refresh = asyncio.get_running_loop().time()
         except Exception:
             logger.exception("Refresh cycle failed")
-        await asyncio.sleep(30 if settings.collection_enabled else max(900, settings.refresh_interval_seconds))
+        await asyncio.sleep(delay)
