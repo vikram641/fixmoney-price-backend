@@ -3,6 +3,35 @@ from db.mongo import database, snapshot_key
 
 FAILURE_LIMIT = 3
 COOLDOWN_SECONDS = 900
+from pydantic import BaseModel, Field
+from fastapi import APIRouter, Header, HTTPException
+from api.config import settings
+from secrets import compare_digest
+
+router = APIRouter(prefix="/v1/admin", tags=["monitoring"])
+
+class HealthConfig(BaseModel):
+    failure_limit: int = Field(default=3, ge=1, le=20)
+    cooldown_seconds: int = Field(default=900, ge=60, le=86400)
+
+async def health_config(db):
+    doc = await db.system_configs.find_one({"_id": "platform_health"})
+    return HealthConfig.model_validate(doc or {})
+
+@router.get("/platform-health")
+async def platform_health(x_collection_token: str = Header(default="")):
+    if not settings.collection_token or not compare_digest(x_collection_token, settings.collection_token):
+        raise HTTPException(403, "Forbidden")
+    db = database()
+    if db is None:
+        raise HTTPException(503, "Database unavailable")
+    rows = await db.platform_health.find({}, {"_id": 0}).limit(500).to_list(length=500)
+    now = datetime.now(timezone.utc)
+    for row in rows:
+        until = row.get("cooldown_until")
+        row["circuit_open"] = bool(until and until.replace(tzinfo=timezone.utc) > now)
+    return {"config": (await health_config(db)).model_dump(), "platforms": rows}
+
 TECHNICAL_FAILURES = {"ERROR", "TIMEOUT", "AUTH_REQUIRED"}
 
 def health_key(platform, pin, lat, lon):
@@ -41,6 +70,7 @@ async def record_health(status, pin, lat, lon):
     doc = await db.platform_health.find_one_and_update(
         {"_id": key}, {"$set": fields, "$inc": increments},
         upsert=True, return_document=ReturnDocument.AFTER)
-    if failed and doc["consecutive_failures"] >= FAILURE_LIMIT:
+    config = await health_config(db)
+    if failed and doc["consecutive_failures"] >= config.failure_limit:
         await db.platform_health.update_one({"_id": key}, {"$set": {
-            "cooldown_until": now + timedelta(seconds=COOLDOWN_SECONDS)}})
+            "cooldown_until": now + timedelta(seconds=config.cooldown_seconds)}})
