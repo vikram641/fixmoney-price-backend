@@ -3,6 +3,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 
 from api.config import settings
+from api.cities import location_status
 from api.search import execute_concurrent_search
 from db.mongo import database
 
@@ -22,6 +23,9 @@ async def refresh_once():
                 {"refresh_attempted_at": {"$lte": cutoff}}],
     }).sort("observed_at", 1).limit(limit).to_list(length=limit)
     for doc in docs:
+        access = await location_status(db, doc['pin'], doc['lat'], doc['lon'], doc['platforms'])
+        if not access['service_available']:
+            continue
         claimed = await db.search_snapshots.update_one(
             {"_id": doc["_id"], "$or": [
                 {"refresh_attempted_at": {"$exists": False}},
@@ -55,6 +59,10 @@ async def collect_once():
          "$inc": {"attempts": 1}},
         sort=[("next_attempt", 1)], return_document=ReturnDocument.AFTER)
     if not job:
+        return
+    access = await location_status(db, job['pin'], job['lat'], job['lon'], job['platforms'])
+    if not access['service_available']:
+        await db.collection_queue.update_one({'_id': job['_id']}, {'$set': {'status': 'PENDING'}, '$inc': {'attempts': -1}})
         return
     try:
         await execute_concurrent_search(query=job["query_key"], pin=job["pin"],
