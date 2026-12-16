@@ -40,10 +40,41 @@ async def refresh_once():
         await asyncio.sleep(5)
 
 
+async def collect_once():
+    if not settings.collection_enabled:
+        return
+    db = database()
+    if db is None:
+        return
+    now = datetime.now(timezone.utc)
+    from pymongo import ReturnDocument
+    job = await db.collection_queue.find_one_and_update(
+        {"status": {"$in": ["PENDING", "RUNNING"]}, "next_attempt": {"$lte": now},
+         "attempts": {"$lt": 3}},
+        {"$set": {"status": "RUNNING", "next_attempt": now + timedelta(minutes=30)},
+         "$inc": {"attempts": 1}},
+        sort=[("next_attempt", 1)], return_document=ReturnDocument.AFTER)
+    if not job:
+        return
+    try:
+        await execute_concurrent_search(query=job["query_key"], pin=job["pin"],
+            lat=job["lat"], lon=job["lon"], platforms=job["platforms"], force_refresh=True)
+        saved = await db.search_snapshots.find_one({"_id": job["_id"], "observed_at": {"$gte": now}})
+        status = "DONE" if saved else ("FAILED" if job["attempts"] >= 3 else "PENDING")
+    except Exception:
+        logger.exception("Collection failed")
+        status = "FAILED" if job["attempts"] >= 3 else "PENDING"
+    await db.collection_queue.update_one({"_id": job["_id"]}, {"$set": {"status": status}})
+
+
 async def run_refresh_cycle():
+    last_refresh = float("-inf")
     while True:
         try:
-            await refresh_once()
+            await collect_once()
+            if asyncio.get_running_loop().time() - last_refresh >= max(900, settings.refresh_interval_seconds):
+                await refresh_once()
+                last_refresh = asyncio.get_running_loop().time()
         except Exception:
             logger.exception("Refresh cycle failed")
-        await asyncio.sleep(max(900, settings.refresh_interval_seconds))
+        await asyncio.sleep(30 if settings.collection_enabled else max(900, settings.refresh_interval_seconds))
