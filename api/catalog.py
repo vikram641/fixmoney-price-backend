@@ -3,6 +3,12 @@ from fastapi import APIRouter, HTTPException, Query
 from pymongo.errors import PyMongoError
 from db.mongo import database, snapshot_key
 from db.cache import read_snapshot, write_snapshot
+from api.catalog_engine import search_listings
+from api.config import settings
+from fastapi import Header
+from api.models import SearchRequest
+from secrets import compare_digest
+from datetime import timedelta
 
 router = APIRouter(prefix="/v1/products", tags=["catalog"])
 
@@ -33,6 +39,17 @@ async def catalog_search(
             doc = {"response": doc["response"], "observed_at": observed.isoformat()}
             await write_snapshot(key, doc)
     if doc is None:
+        try:
+            groups, observed = await search_listings(db, query, pin, lat, lon, platforms)
+        except PyMongoError:
+            raise HTTPException(503, "Catalog database unavailable")
+        if groups:
+            age = max(0, (datetime.now(timezone.utc) - observed).total_seconds())
+            return {"query": query, "pin": pin, "total_groups": len(groups),
+                    "results": groups, "platform_statuses": [], "cached": False,
+                    "source": "mongodb_catalog", "status": "AVAILABLE",
+                    "observed_at": observed.isoformat(), "age_seconds": int(age),
+                    "stale": age > 900}
         return {"query": query, "pin": pin, "total_groups": 0,
                 "results": [], "platform_statuses": [], "cached": False,
                 "source": "mongodb", "status": "NOT_COLLECTED",
@@ -65,4 +82,49 @@ async def listing_history(
         ).sort("observed_at", -1).limit(limit).to_list(length=limit)
     except PyMongoError:
         raise HTTPException(503, "Catalog database unavailable")
+    for row in rows:
+        observed = row["observed_at"]
+        row["observed_at"] = (observed.replace(tzinfo=timezone.utc)
+                              if observed.tzinfo is None else observed).isoformat()
     return {"listing_id": listing_id, "pin": pin, "history": rows}
+
+
+@router.get("/autocomplete")
+async def autocomplete(query: str = Query(min_length=1, max_length=100),
+                       pin: str = Query(pattern=r"^[0-9]{6}$"),
+                       lat: float = Query(ge=-90, le=90),
+                       lon: float = Query(ge=-180, le=180)):
+    db = database()
+    if db is None:
+        raise HTTPException(503, "Catalog database not configured")
+    # Suggestions come from previously collected searches at this location.
+    import re
+    rows = await db.search_snapshots.find(
+        {"pin": pin, "lat": lat, "lon": lon,
+         "query_key": {"$regex": "^" + re.escape(query.strip().casefold())}},
+        {"query_key": 1}).limit(30).to_list(length=30)
+    return {"suggestions": sorted({r["query_key"] for r in rows})[:10]}
+
+
+@router.post("/collection", status_code=202)
+async def request_collection(request: SearchRequest, x_collection_token: str = Header(default="")):
+    if not settings.collection_enabled or not settings.collection_token:
+        raise HTTPException(503, "Collection disabled")
+    if not compare_digest(x_collection_token, settings.collection_token):
+        raise HTTPException(403, "Forbidden")
+    query = request.query.strip().casefold()
+    platforms = sorted(set(request.platforms or ["blinkit", "zepto", "flipkart"]))
+    if (not query or len(query) > 100 or not request.pin.isdigit()
+            or len(request.pin) != 6 or request.lat is None or request.lon is None
+            or not set(platforms) <= {"blinkit", "zepto", "flipkart"}):
+        raise HTTPException(422, "Invalid collection request")
+    db = database()
+    if db is None:
+        raise HTTPException(503, "Catalog database not configured")
+    key = snapshot_key(query, request.pin, request.lat, request.lon, platforms)
+    now = datetime.now(timezone.utc)
+    await db.collection_queue.update_one({"_id": key}, {"$setOnInsert": {
+        "query_key": query, "pin": request.pin, "lat": request.lat, "lon": request.lon,
+        "platforms": platforms, "next_attempt": now, "status": "PENDING",
+        "attempts": 0}}, upsert=True)
+    return {"job_id": key, "status": "ACCEPTED"}
