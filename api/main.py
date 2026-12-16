@@ -18,6 +18,7 @@ from db.mongo import init_mongo, close_mongo, database
 from api.cities import router as cities_router, seed_cities
 from db.cache import close_cache
 from api.refresh import run_refresh_cycle
+from api.rate_limit import rate_limit
 
 logging.basicConfig(
     level=logging.INFO,
@@ -61,6 +62,8 @@ app = FastAPI(
     version=settings.app_version,
     lifespan=lifespan,
 )
+
+app.middleware("http")(rate_limit)
 
 app.add_middleware(
     CORSMiddleware,
