@@ -60,6 +60,7 @@ async def collect_once():
         return
     now = datetime.now(timezone.utc)
     await db.collection_queue.update_many({"status": "RUNNING", "attempts": {"$gte": 3}, "next_attempt": {"$lte": now}}, {"$set": {"status": "FAILED"}})
+    await db.collection_queue.update_one({"status": {"$in": ["FAILED", "PARTIAL_DONE"]}, "recovery_count": {"$ne": 1}, "next_attempt": {"$lte": now - timedelta(minutes=30)}}, {"$set": {"status": "PENDING", "attempts": 0, "next_attempt": now, "recovery_count": 1}})
     from pymongo import ReturnDocument
     job = await db.collection_queue.find_one_and_update(
         {"status": {"$in": ["PENDING", "RUNNING"]}, "next_attempt": {"$lte": now},
@@ -77,8 +78,8 @@ async def collect_once():
     try:
         await execute_concurrent_search(query=job["query_key"], pin=job["pin"],
             lat=job["lat"], lon=job["lon"], platforms=job["platforms"], force_refresh=True, retry_partial=True)
-        saved = await db.search_snapshots.find_one({"_id": job["_id"], "updated_at": {"$gte": now}, "complete": True})
-        status = "DONE" if saved else ("FAILED" if job["attempts"] >= 3 else "PENDING")
+        saved = await db.search_snapshots.find_one({"_id": job["_id"], "updated_at": {"$gte": now}})
+        status = ("DONE" if saved.get("complete") else "PARTIAL_DONE") if saved else ("FAILED" if job["attempts"] >= 3 else "PENDING")
     except Exception:
         logger.exception("Collection failed")
         status = "FAILED" if job["attempts"] >= 3 else "PENDING"
