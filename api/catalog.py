@@ -5,6 +5,7 @@ from db.mongo import database, snapshot_key
 from db.cache import read_snapshot, write_snapshot
 from api.catalog_engine import search_listings
 from api.config import settings
+from api.cities import location_status
 from fastapi import Header
 from api.models import SearchRequest
 from secrets import compare_digest
@@ -24,6 +25,9 @@ async def catalog_search(
     db = database()
     if db is None:
         raise HTTPException(503, "Catalog database not configured")
+    access = await location_status(db, pin, lat, lon, platforms)
+    if not access['service_available']:
+        return {**access, 'query': query, 'pin': pin, 'total_groups': 0, 'results': []}
     key = snapshot_key(query, pin, lat, lon, platforms)
     doc = await read_snapshot(key)
     source = "redis" if doc is not None else "mongodb"
@@ -75,6 +79,9 @@ async def listing_history(
     db = database()
     if db is None:
         raise HTTPException(503, "Catalog database not configured")
+    access = await location_status(db, pin, lat, lon)
+    if not access['service_available']:
+        return {**access, 'history': []}
     key = snapshot_key(listing_id, pin, lat, lon, [])
     try:
         rows = await db.price_history.find(
@@ -97,6 +104,9 @@ async def autocomplete(query: str = Query(min_length=1, max_length=100),
     db = database()
     if db is None:
         raise HTTPException(503, "Catalog database not configured")
+    access = await location_status(db, pin, lat, lon)
+    if not access['service_available']:
+        return {**access, 'suggestions': []}
     # Suggestions come from previously collected searches at this location.
     import re
     rows = await db.search_snapshots.find(
@@ -121,6 +131,9 @@ async def request_collection(request: SearchRequest, x_collection_token: str = H
     db = database()
     if db is None:
         raise HTTPException(503, "Catalog database not configured")
+    access = await location_status(db, request.pin, request.lat, request.lon, platforms)
+    if not access['service_available']:
+        raise HTTPException(409, detail=access)
     key = snapshot_key(query, request.pin, request.lat, request.lon, platforms)
     now = datetime.now(timezone.utc)
     await db.collection_queue.update_one({"_id": key}, {"$setOnInsert": {
