@@ -14,7 +14,8 @@ from api.catalog import router as catalog_router
 from api.alerts import router as alerts_router, run_alerts_check_cycle
 from api.geo import geocode_pin, reverse_geocode
 from db.repository import init_database
-from db.mongo import init_mongo, close_mongo
+from db.mongo import init_mongo, close_mongo, database
+from api.cities import router as cities_router, seed_cities
 from db.cache import close_cache
 from api.refresh import run_refresh_cycle
 
@@ -31,6 +32,8 @@ async def lifespan(app: FastAPI):
     await init_database()
     try:
         await init_mongo()
+        if database() is not None:
+            await seed_cities(database())
         alert_task = asyncio.create_task(run_alerts_check_cycle())
         refresh_task = (asyncio.create_task(run_refresh_cycle())
                         if settings.refresh_enabled else None)
@@ -69,6 +72,7 @@ app.add_middleware(
 
 app.include_router(search_router)
 app.include_router(catalog_router)
+app.include_router(cities_router)
 app.include_router(alerts_router)
 
 location_file = settings.data_dir / "location.json"
