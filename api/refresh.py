@@ -28,7 +28,7 @@ async def refresh_once(config=None):
     for doc in docs:
         if not await can_collect(config):
             break
-        if settings.collection_enabled and await db.collection_queue.find_one({'status': 'PENDING', 'next_attempt': {'$lte': datetime.now(timezone.utc)}}):
+        if settings.collection_enabled and await db.collection_queue.find_one({'status': 'PENDING', 'priority': {'$gte': 100}, 'next_attempt': {'$lte': datetime.now(timezone.utc)}}):
             break
         access = await location_status(db, doc['pin'], doc['lat'], doc['lon'], doc['platforms'])
         if not access['service_available']:
@@ -59,12 +59,17 @@ async def collect_once():
     if db is None:
         return
     now = datetime.now(timezone.utc)
-    await db.collection_queue.update_many({"status": "RUNNING", "attempts": {"$gte": 3}, "next_attempt": {"$lte": now}}, {"$set": {"status": "FAILED"}})
-    await db.collection_queue.update_one({"status": {"$in": ["FAILED", "PARTIAL_DONE"]}, "recovery_count": {"$ne": 1}, "next_attempt": {"$lte": now - timedelta(minutes=30)}}, {"$set": {"status": "PENDING", "attempts": 0, "next_attempt": now, "recovery_count": 1}})
+    policy = await db.system_configs.find_one({"_id": "collection_policy"}) or {}
+    max_attempts = max(1, min(10, int(policy.get("max_attempts", 3))))
+    max_recoveries = max(0, min(3, int(policy.get("max_recoveries", 1))))
+    recovery_minutes = max(15, min(1440, int(policy.get("recovery_minutes", 30))))
+    await db.collection_queue.update_many({"status": "RUNNING", "attempts": {"$gte": max_attempts}, "next_attempt": {"$lte": now}}, {"$set": {"status": "FAILED"}})
+    if max_recoveries:
+        await db.collection_queue.update_one({"status": {"$in": ["FAILED", "PARTIAL_DONE"]}, "$or": [{"recovery_count": {"$exists": False}}, {"recovery_count": {"$lt": max_recoveries}}], "next_attempt": {"$lte": now - timedelta(minutes=recovery_minutes)}}, {"$set": {"status": "PENDING", "attempts": 0, "next_attempt": now}, "$inc": {"recovery_count": 1}})
     from pymongo import ReturnDocument
     job = await db.collection_queue.find_one_and_update(
         {"status": {"$in": ["PENDING", "RUNNING"]}, "next_attempt": {"$lte": now},
-         "attempts": {"$lt": 3}},
+         "attempts": {"$lt": max_attempts}},
         {"$set": {"status": "RUNNING", "next_attempt": now + timedelta(minutes=30)},
          "$inc": {"attempts": 1}},
         sort=[("priority", -1), ("next_attempt", 1)], return_document=ReturnDocument.AFTER)
@@ -79,10 +84,10 @@ async def collect_once():
         await execute_concurrent_search(query=job["query_key"], pin=job["pin"],
             lat=job["lat"], lon=job["lon"], platforms=job["platforms"], force_refresh=True, retry_partial=True)
         saved = await db.search_snapshots.find_one({"_id": job["_id"], "updated_at": {"$gte": now}})
-        status = ("DONE" if saved.get("complete") else "PARTIAL_DONE") if saved else ("FAILED" if job["attempts"] >= 3 else "PENDING")
+        status = ("DONE" if saved.get("complete") else "PARTIAL_DONE") if saved else ("FAILED" if job["attempts"] >= max_attempts else "PENDING")
     except Exception:
         logger.exception("Collection failed")
-        status = "FAILED" if job["attempts"] >= 3 else "PENDING"
+        status = "FAILED" if job["attempts"] >= max_attempts else "PENDING"
     await db.collection_queue.update_one({"_id": job["_id"]}, {"$set": {"status": status, "next_attempt": datetime.now(timezone.utc) + timedelta(seconds=retry_delay(job["attempts"]))}})
     logger.info("Collection finished: %s %s", job["_id"], status)
 
