@@ -25,6 +25,8 @@ class Settings(BaseSettings):
     refresh_enabled: bool = False
     refresh_interval_seconds: int = 1800
     refresh_batch_size: int = 3
+    collection_enabled: bool = False
+    collection_token: str | None = None
 
     alert_check_interval_seconds: int = 900
     cache_ttl_seconds: int = 300
