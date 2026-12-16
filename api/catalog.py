@@ -157,7 +157,7 @@ async def request_collection(request: SearchRequest, x_collection_token: str = H
     await db.collection_queue.update_one({"_id": key}, {"$setOnInsert": {
         "query_key": query, "pin": request.pin, "lat": request.lat, "lon": request.lon,
         "platforms": platforms, "next_attempt": now, "status": "PENDING",
-        "attempts": 0, "priority": 100, "created_at": now}}, upsert=True)
+        "attempts": 0, "created_at": now}, "$max": {"priority": 100}}, upsert=True)
     job = await db.collection_queue.find_one({"_id": key})
     return {"job_id": key, "status": {"PENDING": "QUEUED", "RUNNING": "COLLECTING", "DONE": "DONE", "FAILED": "COLLECTION_FAILED"}.get(job["status"], job["status"])}
 
