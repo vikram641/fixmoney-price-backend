@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 import hashlib
 import json
-from pymongo import AsyncMongoClient, DESCENDING
+from pymongo import AsyncMongoClient, DESCENDING, UpdateOne
 from api.config import settings
 from db.cache import invalidate_snapshot
 
@@ -53,6 +53,9 @@ async def save_snapshot(response, lat, lon, platforms):
         return
     observed = datetime.now(timezone.utc)
     key = snapshot_key(response.query, response.pin, lat, lon, platforms)
+    listings = {}
+    prices = {}
+    observations = {}
     for group in response.results:
         for product in group.platforms:
             if not product.listing_id:
@@ -60,27 +63,40 @@ async def save_snapshot(response, lat, lon, platforms):
             listing = product.model_dump()
             for field in ("price", "mrp", "in_stock", "eta", "unit_pricing"):
                 listing.pop(field, None)
-            await db.platform_listings.update_one(
-                {"_id": product.listing_id}, {"$set": listing}, upsert=True)
+            listings[product.listing_id] = listing
             price_key = snapshot_key(product.listing_id, response.pin, lat, lon, [])
-            observation = {
+            observations[price_key] = {
                 "location_listing_id": price_key, "listing_id": product.listing_id,
                 "pin": response.pin, "lat": lat, "lon": lon,
                 "observed_at": observed, "price": product.price,
                 "mrp": product.mrp, "in_stock": product.in_stock,
                 "platform": product.platform,
             }
-            previous = await db.price_history.find_one(
-                {"location_listing_id": price_key}, sort=[("observed_at", DESCENDING)])
-            if price_changed(previous, observation):
-                await db.price_history.insert_one(observation)
-            await db.latest_prices.update_one(
-                {"_id": price_key},
-                {"$set": {"listing_id": product.listing_id, "pin": response.pin,
-                          "lat": lat, "lon": lon, "observed_at": observed,
-                          "last_checked_at": observed,
-                          "price": product.price, "mrp": product.mrp,
-                          "in_stock": product.in_stock, "eta": product.eta}}, upsert=True)
+            prices[price_key] = {
+                "listing_id": product.listing_id, "pin": response.pin,
+                "lat": lat, "lon": lon, "observed_at": observed,
+                "last_checked_at": observed, "price": product.price,
+                "mrp": product.mrp, "in_stock": product.in_stock, "eta": product.eta,
+            }
+    if listings:
+        await db.platform_listings.bulk_write([
+            UpdateOne({"_id": key}, {"$set": value}, upsert=True)
+            for key, value in listings.items()
+        ], ordered=False)
+        cursor = await db.price_history.aggregate([
+            {"$match": {"location_listing_id": {"$in": list(observations)}}},
+            {"$sort": {"location_listing_id": 1, "observed_at": -1, "_id": -1}},
+            {"$group": {"_id": "$location_listing_id", "latest": {"$first": "$$ROOT"}}},
+        ])
+        previous = {row["_id"]: row["latest"] async for row in cursor}
+        changed = [value for key, value in observations.items()
+                   if price_changed(previous.get(key), value)]
+        if changed:
+            await db.price_history.insert_many(changed, ordered=False)
+        await db.latest_prices.bulk_write([
+            UpdateOne({"_id": key}, {"$set": value}, upsert=True)
+            for key, value in prices.items()
+        ], ordered=False)
     if response.results and all(s.status in {"SUCCESS", "DISABLED"} for s in response.platform_statuses):
         await db.search_snapshots.update_one(
             {"_id": key},
