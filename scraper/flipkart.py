@@ -134,8 +134,8 @@ class FlipkartScraper(BaseScraper):
                 return products
             except Exception as exc:
                 self._located = None
-                logger.error("Flipkart search failed: %s", exc)
-                return []
+                logger.exception("Flipkart search failed: %s", exc)
+                raise
 
     async def close_context(self) -> None:
         if self._client is not None:
