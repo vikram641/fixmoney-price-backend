@@ -16,6 +16,7 @@ from api.geo import geocode_pin, reverse_geocode
 from db.repository import init_database
 from db.mongo import init_mongo, close_mongo
 from db.cache import close_cache
+from api.refresh import run_refresh_cycle
 
 logging.basicConfig(
     level=logging.INFO,
@@ -31,9 +32,14 @@ async def lifespan(app: FastAPI):
     try:
         await init_mongo()
         alert_task = asyncio.create_task(run_alerts_check_cycle())
+        refresh_task = (asyncio.create_task(run_refresh_cycle())
+                        if settings.refresh_enabled else None)
         try:
             yield
         finally:
+            if refresh_task is not None:
+                refresh_task.cancel()
+                await asyncio.gather(refresh_task, return_exceptions=True)
             alert_task.cancel()
             try:
                 await alert_task
