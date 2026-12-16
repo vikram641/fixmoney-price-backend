@@ -76,8 +76,8 @@ async def collect_once():
         return
     try:
         await execute_concurrent_search(query=job["query_key"], pin=job["pin"],
-            lat=job["lat"], lon=job["lon"], platforms=job["platforms"], force_refresh=True)
-        saved = await db.search_snapshots.find_one({"_id": job["_id"], "observed_at": {"$gte": now}, "complete": True})
+            lat=job["lat"], lon=job["lon"], platforms=job["platforms"], force_refresh=True, retry_partial=True)
+        saved = await db.search_snapshots.find_one({"_id": job["_id"], "updated_at": {"$gte": now}, "complete": True})
         status = "DONE" if saved else ("FAILED" if job["attempts"] >= 3 else "PENDING")
     except Exception:
         logger.exception("Collection failed")
