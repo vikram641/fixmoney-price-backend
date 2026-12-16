@@ -25,6 +25,7 @@ async def init_mongo():
     await db.search_snapshots.create_index([("pin", 1), ("query_key", 1), ("observed_at", DESCENDING)])
     await db.platform_listings.create_index([("platform", 1)])
     await db.latest_prices.create_index([("listing_id", 1), ("pin", 1)])
+    await db.price_history.create_index([("location_listing_id", 1), ("observed_at", DESCENDING)])
 
 
 async def close_mongo():
@@ -55,6 +56,13 @@ async def save_snapshot(response, lat, lon, platforms):
             await db.platform_listings.update_one(
                 {"_id": product.listing_id}, {"$set": listing}, upsert=True)
             price_key = snapshot_key(product.listing_id, response.pin, lat, lon, [])
+            await db.price_history.insert_one({
+                "location_listing_id": price_key, "listing_id": product.listing_id,
+                "pin": response.pin, "lat": lat, "lon": lon,
+                "observed_at": observed, "price": product.price,
+                "mrp": product.mrp, "in_stock": product.in_stock,
+                "platform": product.platform,
+            })
             await db.latest_prices.update_one(
                 {"_id": price_key},
                 {"$set": {"listing_id": product.listing_id, "pin": response.pin,
