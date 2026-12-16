@@ -21,6 +21,7 @@ async def catalog_search(
     lat: float = Query(ge=-90, le=90),
     lon: float = Query(ge=-180, le=180),
     platforms: list[str] = Query(default=["blinkit", "zepto", "flipkart"]),
+    x_collection_token: str = Header(default=""),
 ):
     db = database()
     if db is None:
@@ -54,6 +55,9 @@ async def catalog_search(
                     "source": "mongodb_catalog", "status": "AVAILABLE",
                     "observed_at": observed.isoformat(), "age_seconds": int(age),
                     "stale": age > 900}
+        if settings.collection_enabled and settings.collection_token and compare_digest(x_collection_token, settings.collection_token):
+            job = await request_collection(SearchRequest(query=query, pin=pin, lat=lat, lon=lon, platforms=platforms), x_collection_token)
+            return {"query": query, "pin": pin, "total_groups": 0, "results": [], **job}
         return {"query": query, "pin": pin, "total_groups": 0,
                 "results": [], "platform_statuses": [], "cached": False,
                 "source": "mongodb", "status": "NOT_COLLECTED",
@@ -136,8 +140,31 @@ async def request_collection(request: SearchRequest, x_collection_token: str = H
         raise HTTPException(409, detail=access)
     key = snapshot_key(query, request.pin, request.lat, request.lon, platforms)
     now = datetime.now(timezone.utc)
+    existing = await db.collection_queue.find_one({"_id": key})
+    if not existing:
+        if await db.collection_queue.count_documents({"status": {"$in": ["PENDING", "RUNNING"]}}) >= 100:
+            raise HTTPException(429, "Collection queue full")
     await db.collection_queue.update_one({"_id": key}, {"$setOnInsert": {
         "query_key": query, "pin": request.pin, "lat": request.lat, "lon": request.lon,
         "platforms": platforms, "next_attempt": now, "status": "PENDING",
-        "attempts": 0}}, upsert=True)
-    return {"job_id": key, "status": "ACCEPTED"}
+        "attempts": 0, "priority": 100, "created_at": now}}, upsert=True)
+    job = await db.collection_queue.find_one({"_id": key})
+    return {"job_id": key, "status": {"PENDING": "QUEUED", "RUNNING": "COLLECTING", "DONE": "DONE", "FAILED": "COLLECTION_FAILED"}.get(job["status"], job["status"])}
+
+
+@router.get("/collection/{job_id}")
+async def collection_status(job_id: str, x_collection_token: str = Header(default="")):
+    if not settings.collection_token or not compare_digest(x_collection_token, settings.collection_token):
+        raise HTTPException(403, "Forbidden")
+    db = database()
+    if db is None:
+        raise HTTPException(503, "Catalog database not configured")
+    job = await db.collection_queue.find_one({"_id": job_id})
+    if not job:
+        raise HTTPException(404, "Job not found")
+    access = await location_status(db, job["pin"], job["lat"], job["lon"], job["platforms"])
+    if not access["service_available"]:
+        return {"job_id": job_id, **access}
+    return {"job_id": job_id, "status": {"PENDING": "QUEUED", "RUNNING": "COLLECTING",
+            "DONE": "DONE", "FAILED": "COLLECTION_FAILED"}.get(job["status"], job["status"]),
+            "attempts": job["attempts"]}
