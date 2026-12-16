@@ -51,18 +51,20 @@ def snapshot_coverage(statuses):
     return bool(statuses) and all(s.status in {"SUCCESS", "DISABLED"} for s in statuses)
 
 
-async def save_snapshot(response, lat, lon, platforms):
+async def save_snapshot(response, lat, lon, platforms, retained_times=None):
     db = database()
     if db is None:
         return
     observed = datetime.now(timezone.utc)
     key = snapshot_key(response.query, response.pin, lat, lon, platforms)
+    retained_times = retained_times or {}
+    platform_times = {s.platform: retained_times.get(s.platform, observed) for s in response.platform_statuses if s.status == 'SUCCESS'}
     listings = {}
     prices = {}
     observations = {}
     for group in response.results:
         for product in group.platforms:
-            if not product.listing_id:
+            if not product.listing_id or product.platform in retained_times:
                 continue
             listing = product.model_dump()
             for field in ("price", "mrp", "in_stock", "eta", "unit_pricing"):
@@ -107,7 +109,8 @@ async def save_snapshot(response, lat, lon, platforms):
             {"_id": key},
             {"$set": {"query_key": response.query.strip().casefold(), "pin": response.pin,
                       "lat": lat, "lon": lon, "platforms": sorted(set(platforms)),
-                      "observed_at": observed, "complete": complete,
+                      "observed_at": min(platform_times.values(), default=observed), "updated_at": observed,
+                      "platform_observed_at": platform_times, "complete": complete,
                       "response": response.model_dump(mode="json")}},
             upsert=True)
         await invalidate_snapshot(key)
