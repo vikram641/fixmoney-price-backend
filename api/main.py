@@ -19,6 +19,7 @@ from api.cities import router as cities_router, seed_cities
 from db.cache import close_cache
 from api.refresh import run_refresh_cycle
 from api.rate_limit import rate_limit
+from api.platform_health import router as health_router
 
 logging.basicConfig(
     level=logging.INFO,
@@ -76,6 +77,7 @@ app.add_middleware(
 app.include_router(search_router)
 app.include_router(catalog_router)
 app.include_router(cities_router)
+app.include_router(health_router)
 app.include_router(alerts_router)
 
 location_file = settings.data_dir / "location.json"
