@@ -1,0 +1,48 @@
+from datetime import datetime, timezone
+from db.mongo import snapshot_key
+
+SEEDS = {
+    "dairy": ("Amul Milk", "Mother Dairy Milk", "Curd", "Paneer", "Butter", "Cheese", "Ghee", "Buttermilk", "Lassi", "Cream"),
+    "staples": ("Atta", "Basmati Rice", "Poha", "Suji", "Besan", "Maida", "Oats", "Dalia", "Sugar", "Salt"),
+    "pulses": ("Toor Dal", "Moong Dal", "Masoor Dal", "Chana Dal", "Urad Dal", "Rajma", "Kabuli Chana", "Kala Chana", "Green Peas", "Soy Chunks"),
+    "produce": ("Potato", "Onion", "Tomato", "Carrot", "Cucumber", "Capsicum", "Cauliflower", "Cabbage", "Spinach", "Ginger"),
+    "fruit": ("Banana", "Apple", "Orange", "Papaya", "Grapes", "Pomegranate", "Guava", "Pineapple", "Watermelon", "Lemon"),
+    "oil_spices": ("Mustard Oil", "Sunflower Oil", "Groundnut Oil", "Soybean Oil", "Turmeric Powder", "Chilli Powder", "Cumin", "Coriander Powder", "Garam Masala", "Black Pepper"),
+    "snacks": ("Parle G", "Marie Biscuit", "Maggi Noodles", "Pasta", "Potato Chips", "Namkeen", "Bread", "Rusk", "Peanut Butter", "Corn Flakes"),
+    "beverages": ("Tea", "Coffee", "Green Tea", "Fruit Juice", "Coconut Water", "Mineral Water", "Lemon Drink", "Chocolate Drink", "Glucose Powder", "Soda Water"),
+    "personal_care": ("Dove Shampoo", "Soap", "Toothpaste", "Toothbrush", "Face Wash", "Body Wash", "Hair Oil", "Hand Wash", "Shaving Cream", "Conditioner"),
+    "household": ("Detergent Powder", "Dishwash Liquid", "Floor Cleaner", "Toilet Cleaner", "Laundry Liquid", "Garbage Bags", "Tissue Paper", "Kitchen Towel", "Scrub Pad", "Glass Cleaner"),
+}
+
+async def discover_once(db):
+    config = await db.system_configs.find_one({"_id": "catalog_discovery"})
+    if not config or config.get("enabled") is not True:
+        return 0
+    # Keep discovery below interactive collection priority.
+    if await db.collection_queue.count_documents({"status": {"$in": ["PENDING", "RUNNING"]}}) >= 5:
+        return 0
+    cities = await db.city_configs.find({"enabled": True}).to_list(length=7)
+    now = datetime.now(timezone.utc)
+    for city in cities:
+        platforms = sorted(p for p in ("blinkit", "zepto", "flipkart")
+                           if city.get("platforms", {}).get(p) is True)
+        if not platforms:
+            continue
+        for location in city.get("locations", []):
+            if not location.get("enabled"):
+                continue
+            pin, lat, lon = (location[k] for k in ("pin", "lat", "lon"))
+            for category, queries in SEEDS.items():
+                for query in queries:
+                    key = snapshot_key(query, pin, lat, lon, platforms)
+                    if await db.search_snapshots.find_one({"_id": key, "complete": {"$ne": False}}, {"_id": 1}):
+                        continue
+                    result = await db.collection_queue.update_one(
+                        {"_id": key}, {"$setOnInsert": {
+                            "query_key": query.casefold(), "pin": pin, "lat": lat, "lon": lon,
+                            "platforms": platforms, "status": "PENDING", "attempts": 0,
+                            "priority": 10, "category": category, "source": "discovery",
+                            "created_at": now, "next_attempt": now}}, upsert=True)
+                    if result.upserted_id is not None:
+                        return 1
+    return 0
