@@ -47,6 +47,10 @@ def price_changed(previous, current):
         for field in ('price', 'mrp', 'in_stock'))
 
 
+def snapshot_coverage(statuses):
+    return bool(statuses) and all(s.status in {"SUCCESS", "DISABLED"} for s in statuses)
+
+
 async def save_snapshot(response, lat, lon, platforms):
     db = database()
     if db is None:
@@ -97,11 +101,13 @@ async def save_snapshot(response, lat, lon, platforms):
             UpdateOne({"_id": key}, {"$set": value}, upsert=True)
             for key, value in prices.items()
         ], ordered=False)
-    if response.results and all(s.status in {"SUCCESS", "DISABLED"} for s in response.platform_statuses):
+    if response.results:
+        complete = snapshot_coverage(response.platform_statuses)
         await db.search_snapshots.update_one(
             {"_id": key},
             {"$set": {"query_key": response.query.strip().casefold(), "pin": response.pin,
                       "lat": lat, "lon": lon, "platforms": sorted(set(platforms)),
-                      "observed_at": observed, "response": response.model_dump(mode="json")}},
+                      "observed_at": observed, "complete": complete,
+                      "response": response.model_dump(mode="json")}},
             upsert=True)
         await invalidate_snapshot(key)
