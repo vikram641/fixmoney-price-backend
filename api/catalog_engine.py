@@ -1,5 +1,5 @@
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from api.models import PlatformProduct
 from api.matching import group_products
 
@@ -16,10 +16,20 @@ def matches(query, listing):
     return bool(wanted) and all(word in haystack for word in wanted)
 
 
+FRESHNESS_SECONDS = 900
+
+
+def is_fresh(observed, now):
+    if observed.tzinfo is None:
+        observed = observed.replace(tzinfo=timezone.utc)
+    return observed >= now - timedelta(seconds=FRESHNESS_SECONDS)
+
+
 async def search_listings(db, query, pin, lat, lon, platforms):
     # Bound the candidate scan; this is a small-catalog MVP, not full-text search.
     pipeline = [
-        {"$match": {"pin": pin, "lat": lat, "lon": lon}},
+        {"$match": {"pin": pin, "lat": lat, "lon": lon,
+                    "observed_at": {"$gte": datetime.now(timezone.utc) - timedelta(seconds=FRESHNESS_SECONDS)}}},
         {"$sort": {"observed_at": -1}},
         {"$limit": 2000},
         {"$lookup": {"from": "platform_listings", "localField": "listing_id",
