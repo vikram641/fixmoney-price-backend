@@ -25,6 +25,8 @@ async def init_mongo():
     await db.search_snapshots.create_index([("pin", 1), ("query_key", 1), ("observed_at", DESCENDING)])
     await db.platform_listings.create_index([("platform", 1)])
     await db.latest_prices.create_index([("listing_id", 1), ("pin", 1)])
+    await db.latest_prices.create_index([("pin", 1), ("lat", 1), ("lon", 1)])
+    await db.collection_queue.create_index([("next_attempt", 1)])
     await db.price_history.create_index([("location_listing_id", 1), ("observed_at", DESCENDING)])
 
 
