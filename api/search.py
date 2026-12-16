@@ -107,6 +107,7 @@ async def execute_concurrent_search(
     lat: float | None = None,
     lon: float | None = None,
     platforms: list[str] | None = None,
+    force_refresh: bool = False,
 ) -> SearchResponse:
     lat, lon = await resolve_lat_lon(pin, lat, lon)
     normalized_query = query.strip().lower()
@@ -114,7 +115,7 @@ async def execute_concurrent_search(
 
     now = time.time()
     async with _cache_lock:
-        if cache_key in SEARCH_CACHE:
+        if not force_refresh and cache_key in SEARCH_CACHE:
             cached_time, cached_response = SEARCH_CACHE[cache_key]
             if now - cached_time < settings.cache_ttl_seconds:
                 return cached_response.model_copy(update={'cached': True, 'query': query})
