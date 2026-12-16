@@ -5,7 +5,8 @@ from api.matching import group_products
 
 
 def tokens(value):
-    return re.findall(r"[^\W_]+", value.casefold(), flags=re.UNICODE)
+    value = re.sub(r"(?<=\d)\s*(ml|kg|mg|g|l)\b", r" \1", value.casefold())
+    return re.findall(r"[^\W_]+", value, flags=re.UNICODE)
 
 
 def matches(query, listing):
