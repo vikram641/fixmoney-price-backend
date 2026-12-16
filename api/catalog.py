@@ -41,7 +41,8 @@ async def catalog_search(
             observed = doc["observed_at"]
             if observed.tzinfo is None:
                 observed = observed.replace(tzinfo=timezone.utc)
-            doc = {"response": doc["response"], "observed_at": observed.isoformat()}
+            doc = {"response": doc["response"], "observed_at": observed.isoformat(),
+                   "complete": doc.get("complete", True)}
             await write_snapshot(key, doc)
     if doc is None:
         try:
@@ -66,8 +67,12 @@ async def catalog_search(
     if observed.tzinfo is None:
         observed = observed.replace(tzinfo=timezone.utc)
     age = max(0, (datetime.now(timezone.utc) - observed).total_seconds())
+    statuses = doc["response"].get("platform_statuses", [])
+    complete = doc.get("complete", all(s["status"] in {"SUCCESS", "DISABLED"} for s in statuses))
     return {**doc["response"], "query": query, "cached": True,
-            "source": source, "status": "AVAILABLE",
+            "source": source, "status": "AVAILABLE" if complete else "PARTIAL_AVAILABLE",
+            "complete": complete,
+            "failed_platforms": [s["platform"] for s in statuses if s["status"] not in {"SUCCESS", "DISABLED"}],
             "observed_at": observed.isoformat(), "age_seconds": int(age),
             "stale": age > 900}
 
