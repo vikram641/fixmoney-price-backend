@@ -124,6 +124,9 @@ class FlipkartScraper(BaseScraper):
                         "requestContext": {"type": "BROWSE_PAGE", "ssid": "", "sqid": ""},
                     },
                 )
+                redirect = (((payload.get('RESPONSE') or {}).get('pageMeta') or {}).get('redirectionObject') or {})
+                if redirect.get('statusCode') == 302:
+                    raise RuntimeError('Flipkart returned application redirect (302); product availability unknown')
                 products = parse_page(payload)
                 if not products:
                     response = payload.get('RESPONSE') or {}
