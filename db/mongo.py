@@ -29,6 +29,8 @@ async def init_mongo():
     await db.collection_queue.create_index([("next_attempt", 1)])
     await db.search_popularity.create_index([("pin", 1), ("lat", 1), ("lon", 1), ("day", 1)])
     await db.search_popularity.create_index("expires_at", expireAfterSeconds=0)
+    await db.search_popularity.create_index([("pin", 1), ("lat", 1), ("lon", 1), ("query_key", 1), ("day", 1)])
+    await db.search_snapshots.create_index("observed_at")
     await db.watchlist.create_index([("price_key", 1)])
     await db.watchlist.create_index([("owner", 1)])
     await db.watch_events.create_index([("owner", 1), ("created_at", DESCENDING)])
