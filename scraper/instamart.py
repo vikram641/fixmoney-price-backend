@@ -67,6 +67,15 @@ def parse_search(payload: dict) -> list[PlatformProduct]:
     return products
 
 
+class InstamartRateLimited(RuntimeError):
+    pass
+
+
+def check_rate_limit(http_status, body=None):
+    if http_status == 429 or (isinstance(body, dict) and str(body.get("statusCode")) == "429"):
+        raise InstamartRateLimited("Instamart rate limit (429)")
+
+
 class InstamartScraper(BaseScraper):
     def __init__(self):
         super().__init__("instamart")
@@ -112,8 +121,10 @@ class InstamartScraper(BaseScraper):
                           "page_type": "INSTAMART_AUTO_SUGGEST_PAGE",
                           "is_pre_search_tag": False},
                 )
+                check_rate_limit(response.status_code)
                 response.raise_for_status()
                 body = response.json()
+                check_rate_limit(response.status_code, body)
                 if not isinstance(body.get("data"), dict) or not isinstance(body["data"].get("cards"), list):
                     raise RuntimeError("Unexpected Instamart response")
                 for product in parse_search(body):
@@ -141,13 +152,18 @@ class InstamartScraper(BaseScraper):
                 nav = await page.goto(
                     "https://instamart.in/search?custom_back=true&query=" + quote_plus(query),
                     wait_until="domcontentloaded", timeout=30000)
+                if nav:
+                    check_rate_limit(nav.status)
                 if nav and nav.status >= 400:
                     raise RuntimeError(f"Instamart navigation HTTP {nav.status}")
             response = await pending.value
+            check_rate_limit(response.status)
             if response.status != 200:
                 raise RuntimeError(f"Instamart browser HTTP {response.status}")
             if (response.request.post_data_json or {}).get("query") != query:
                 raise RuntimeError("Instamart browser query mismatch")
-            return parse_search(await response.json())
+            body = await response.json()
+            check_rate_limit(response.status, body)
+            return parse_search(body)
         finally:
             await page.close()
