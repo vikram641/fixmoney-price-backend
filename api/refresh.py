@@ -36,15 +36,17 @@ async def refresh_once(config=None):
             break
         access = await location_status(db, doc['pin'], doc['lat'], doc['lon'], doc['platforms'])
         if not access['service_available']:
+            await db.search_snapshots.update_one({'_id': doc['_id']}, {'$set': {'refresh_deferred_until': now + timedelta(minutes=30)}})
             logger.info('Refresh skipped: %s %s', doc['query_key'], access['status'])
             continue
         if any([await rate_limit_active(p) for p in doc['platforms']]):
+            await db.search_snapshots.update_one({'_id': doc['_id']}, {'$set': {'refresh_deferred_until': now + timedelta(minutes=5)}})
             continue
         claimed = await db.search_snapshots.update_one(
             {"_id": doc["_id"], "observed_at": {"$lte": cutoff}, "$or": [
                 {"refresh_attempted_at": {"$exists": False}},
                 {"refresh_attempted_at": {"$lte": cutoff}}]},
-            {"$set": {"refresh_attempted_at": datetime.now(timezone.utc)}})
+            {"$set": {"refresh_attempted_at": datetime.now(timezone.utc)}, "$unset": {"refresh_deferred_until": ""}})
         if not claimed.modified_count:
             continue
         completed += 1
@@ -56,6 +58,7 @@ async def refresh_once(config=None):
             logger.info("Scheduled refresh: %s groups; platforms=%s", result.total_groups, [s.model_dump() for s in result.platform_statuses])
         except Exception:
             logger.exception("Scheduled refresh failed")
+            await db.search_snapshots.update_one({'_id': doc['_id']}, {'$set': {'refresh_deferred_until': datetime.now(timezone.utc) + timedelta(minutes=15)}})
         await asyncio.sleep(5)
 
 
