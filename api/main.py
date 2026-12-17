@@ -20,6 +20,7 @@ from db.cache import close_cache
 from api.refresh import run_refresh_cycle
 from api.rate_limit import rate_limit
 from api.platform_health import router as health_router
+from api.watchlist import router as watchlist_router
 
 logging.basicConfig(
     level=logging.INFO,
@@ -79,6 +80,7 @@ app.include_router(catalog_router)
 app.include_router(cities_router)
 app.include_router(health_router)
 app.include_router(alerts_router)
+app.include_router(watchlist_router)
 
 location_file = settings.data_dir / "location.json"
 current_location_lock = asyncio.Lock()
