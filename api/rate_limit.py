@@ -4,6 +4,7 @@ import re
 from redis.exceptions import RedisError
 from starlette.responses import JSONResponse
 from db.cache import client
+from api.config import settings
 
 logger = logging.getLogger(__name__)
 SCRIPT = """
@@ -14,6 +15,10 @@ return {n, redis.call('TTL', KEYS[1])}
 
 def policy(method, path):
     path = path.rstrip("/")
+    if path.startswith("/v1/admin/"):
+        return "admin", 30, True
+    if method == "GET" and path == "/v1/cities":
+        return "cities", 60, False
     if method == "POST" and path == "/v1/products/prices/batch":
         return "batch_prices", 30, True
     if method == "POST" and path == "/search":
@@ -52,7 +57,7 @@ async def rate_limit(request, call_next):
         count, ttl = await conn.eval(SCRIPT, 1, f"fixmoney:ratelimit:v1:{bucket}:{digest}")
     except (RedisError, OSError, ValueError):
         logger.warning("Rate limit store unavailable for %s", bucket)
-        if strict:
+        if strict or settings.production_mode:
             return JSONResponse({"detail": "Rate limit service unavailable"}, status_code=503)
         return await call_next(request)
     if count > limit:
