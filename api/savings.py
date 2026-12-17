@@ -34,26 +34,27 @@ def ranked_deals(rows, prices, listings, allowed, now, limit):
                     observed = observed.replace(tzinfo=timezone.utc)
                 products.append({**p, **{k: current.get(k) for k in ("price", "mrp", "in_stock", "eta")},
                                  "unit_pricing": None, "observed_at": observed})
-            # Revalidate historical groups using the current matching rules.
+            # Preserve valid subgroups instead of rejecting the entire historical group.
             validated = group_products([PlatformProduct.model_validate(p) for p in products])
-            if len(validated) != 1:
-                continue
-            if len({p["platform"] for p in products}) < 2:
-                continue
-            key = tuple(sorted({p["listing_id"] for p in products}))
-            if key in seen:
-                continue
-            seen.add(key)
-            low = min(products, key=lambda p: (p["price"], p["listing_id"]))
-            high = max((p for p in products if p["platform"] != low["platform"]), key=lambda p: p["price"])
-            saving = round(high["price"] - low["price"], 2)
-            if saving <= 0:
-                continue
-            deal = {"cheapest": low, "comparison": high, "savings": saving,
-                    "observed_at": min(low["observed_at"], high["observed_at"])}
-            key = low["listing_id"]
-            if key not in deals or deals[key]["savings"] < saving:
-                deals[key] = deal
+            by_id = {p["listing_id"]: p for p in products}
+            for subgroup in validated:
+                products = [by_id[p.listing_id] for p in subgroup.platforms if p.listing_id in by_id]
+                if len({p["platform"] for p in products}) < 2:
+                    continue
+                key = tuple(sorted({p["listing_id"] for p in products}))
+                if key in seen:
+                    continue
+                seen.add(key)
+                low = min(products, key=lambda p: (p["price"], p["listing_id"]))
+                high = max((p for p in products if p["platform"] != low["platform"]), key=lambda p: p["price"])
+                saving = round(high["price"] - low["price"], 2)
+                if saving <= 0:
+                    continue
+                deal = {"cheapest": low, "comparison": high, "savings": saving,
+                        "observed_at": min(low["observed_at"], high["observed_at"])}
+                key = low["listing_id"]
+                if key not in deals or deals[key]["savings"] < saving:
+                    deals[key] = deal
     return sorted(deals.values(), key=lambda d: (-d["savings"], d["cheapest"]["listing_id"]))[:limit]
 
 @router.get("/best")
