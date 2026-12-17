@@ -88,12 +88,12 @@ ATTRIBUTE_PATTERNS = {
     },
     "processing": {
         "fresh": r"\bfresh\b",
-        "uht": r"\buht\b|\blong\s+life\b",
+        "uht": r"\buht\b|\blong[\s-]+life\b|\bultra[\s-]+high[\s-]+temperature\b",
         "homogenised": r"\bhomogeni[sz]ed\b",
     },
     "packaging": {
         "pouch": r"\bpouch\b",
-        "tetra_pack": r"\btetra\s*pack\b",
+        "tetra_pack": r"\btetra[\s-]*pa[ck]k?\b|\bcarton\b",
         "bottle": r"\bbottle\b",
         "can": r"\bcan\b",
         "jar": r"\bjar\b",
@@ -407,6 +407,12 @@ def is_product_match(
         second_attributes
     ):
         return False
+
+    # Milk packaging and processing are critical even if only one title specifies them.
+    if re.search(r"\bmilk\b", normalize_text(first_cleaned)) or re.search(r"\bmilk\b", normalize_text(second_cleaned)):
+        for category in ("packaging", "processing"):
+            if first_attributes.get(category, set()) != second_attributes.get(category, set()):
+                return False
 
     first_name = comparison_name(first_cleaned)
     second_name = comparison_name(second_cleaned)
