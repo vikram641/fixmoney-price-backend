@@ -99,16 +99,19 @@ class InstamartScraper(BaseScraper):
                 )
                 # url = f"https://www.swiggy.com/instamart/search?custom_back=true&query={quote_plus(query)}"
 
-                url = "https://www.swiggy.com/instamart"
+                url = "https://instamart.in/"
                 logger.info("DEBUG: Opening Instamart search")
 
-                await page.goto(
+                navigation = await page.goto(
                     url,
                     wait_until="domcontentloaded",
                     timeout=60000
                 )
 
-                logger.info("DEBUG: Waiting for manual login")
+                if navigation and navigation.status >= 400:
+                    raise RuntimeError(f"Instamart navigation HTTP {navigation.status}")
+
+                logger.info("DEBUG: Waiting for manual location selection and search")
 
                 await page.wait_for_timeout(120000)
 
@@ -117,7 +120,7 @@ class InstamartScraper(BaseScraper):
 
                 body_text = await page.locator("body").inner_text()
 
-                logger.info("PAGE DATA:\n%s", body_text)
+                logger.info("Instamart page text length: %s", len(body_text))
 
                 await page.screenshot(
                     path="instamart_products.png",
@@ -137,6 +140,7 @@ class InstamartScraper(BaseScraper):
             except Exception as exc:
                 self._located = None
                 logger.error("Instamart search failed: %s", exc)
+                raise
             finally:
                 page.remove_listener("response", on_response)
                 await page.close()
