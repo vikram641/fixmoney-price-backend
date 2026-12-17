@@ -459,6 +459,8 @@ def products_match(
 # --------------------------------------------------
 
 def stable_listing_id(product: PlatformProduct) -> str | None:
+    if product.platform == 'instamart' and product.listing_id:
+        return product.listing_id
     if not product.product_url:
         return None
     url = urlsplit(product.product_url)
