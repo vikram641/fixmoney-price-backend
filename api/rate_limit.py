@@ -14,6 +14,8 @@ return {n, redis.call('TTL', KEYS[1])}
 
 def policy(method, path):
     path = path.rstrip("/")
+    if method == "POST" and path == "/v1/products/prices/batch":
+        return "batch_prices", 30, True
     if method == "POST" and path == "/search":
         return "direct", 3, True
     if method == "POST" and path == "/v1/products/collection":
