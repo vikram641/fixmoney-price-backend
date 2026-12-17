@@ -5,6 +5,8 @@ from api.catalog_engine import FRESHNESS_SECONDS
 from db.mongo import database, snapshot_key
 from api.batch_prices import price_status
 from math import isfinite
+from api.matching import group_products
+from api.models import PlatformProduct
 
 router = APIRouter(prefix="/v1/savings", tags=["savings"])
 
@@ -32,6 +34,10 @@ def ranked_deals(rows, prices, listings, allowed, now, limit):
                     observed = observed.replace(tzinfo=timezone.utc)
                 products.append({**p, **{k: current.get(k) for k in ("price", "mrp", "in_stock", "eta")},
                                  "unit_pricing": None, "observed_at": observed})
+            # Revalidate historical groups using the current matching rules.
+            validated = group_products([PlatformProduct.model_validate(p) for p in products])
+            if len(validated) != 1:
+                continue
             if len({p["platform"] for p in products}) < 2:
                 continue
             key = tuple(sorted({p["listing_id"] for p in products}))
