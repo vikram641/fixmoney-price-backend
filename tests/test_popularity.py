@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock
 import pytest
@@ -20,31 +21,28 @@ def test_invalid_policy():
 def test_normalization():
     assert normalize_query("  AMUL   Milk ") == "amul milk"
 
-@pytest.mark.asyncio
-async def test_record_search():
+def test_record_search():
     db = MagicMock()
     db.search_popularity.update_one = AsyncMock()
-    await record_search(db, " AMUL Milk ", "122001", 28.46, 77.06, NOW)
+    asyncio.run(record_search(db, " AMUL Milk ", "122001", 28.46, 77.06, NOW))
     args = db.search_popularity.update_one.call_args.args
     assert args[1]["$inc"] == {"search_count": 1}
     assert args[1]["$setOnInsert"]["query_key"] == "amul milk"
     assert args[1]["$setOnInsert"]["day"].hour == 0
     assert db.search_popularity.update_one.call_args.kwargs["upsert"]
 
-@pytest.mark.asyncio
-async def test_empty_search_not_counted():
+def test_empty_search_not_counted():
     db = MagicMock()
     db.search_popularity.update_one = AsyncMock()
-    await record_search(db, "   ", "122001", 28.46, 77.06, NOW)
+    asyncio.run(record_search(db, "   ", "122001", 28.46, 77.06, NOW))
     db.search_popularity.update_one.assert_not_awaited()
 
-@pytest.mark.asyncio
-async def test_popular_window():
+def test_popular_window():
     db = MagicMock()
     cursor = MagicMock()
     cursor.to_list = AsyncMock(return_value=[{"query": "milk", "search_count": 3}])
     db.search_popularity.aggregate = AsyncMock(return_value=cursor)
-    result = await popular_searches(db, "122001", 28.46, 77.06, 10, NOW)
+    result = asyncio.run(popular_searches(db, "122001", 28.46, 77.06, 10, NOW))
     pipeline = db.search_popularity.aggregate.call_args.args[0]
     assert pipeline[0]["$match"]["day"]["$gte"].day == 11
     assert pipeline[0]["$match"]["pin"] == "122001"
