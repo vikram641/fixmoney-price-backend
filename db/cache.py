@@ -1,5 +1,5 @@
 import json
-from redis.asyncio import Redis
+from redis.asyncio import Redis, BlockingConnectionPool
 from redis.exceptions import RedisError
 from api.config import settings
 
@@ -11,8 +11,14 @@ def client():
     if not settings.redis_url:
         return None
     if _client is None:
-        _client = Redis.from_url(settings.redis_url, decode_responses=True,
-                                 socket_connect_timeout=0.5, socket_timeout=0.5)
+        pool = BlockingConnectionPool.from_url(
+            settings.redis_url, decode_responses=True,
+            socket_connect_timeout=settings.redis_connect_timeout,
+            socket_timeout=settings.redis_socket_timeout,
+            max_connections=settings.redis_max_connections,
+            timeout=settings.redis_pool_timeout,
+        )
+        _client = Redis.from_pool(pool)
     return _client
 
 
