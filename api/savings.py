@@ -102,3 +102,21 @@ async def recent(pin: str = Query(pattern=r"^[0-9]{6}$"), lat: float = Query(ge=
     rows = await db.search_snapshots.find({"pin": pin, "lat": lat, "lon": lon},
         {"query_key": 1}).sort("observed_at", -1).limit(100).to_list(length=100)
     return {"queries": list(dict.fromkeys(r["query_key"] for r in rows))[:20]}
+
+
+@router.get("/popular-searches")
+async def popular(pin: str = Query(pattern=r"^[0-9]{6}$"), lat: float = Query(ge=-90, le=90),
+                  lon: float = Query(ge=-180, le=180), limit: int = Query(10, ge=1, le=50)):
+    from api.popularity import popular_searches
+    from pymongo.errors import PyMongoError
+    db = database()
+    if db is None:
+        raise HTTPException(503, "Catalog unavailable")
+    access = await location_status(db, pin, lat, lon)
+    if not access["service_available"]:
+        return {**access, "queries": []}
+    try:
+        queries = await popular_searches(db, pin, lat, lon, limit)
+    except PyMongoError:
+        raise HTTPException(503, "Popularity unavailable")
+    return {"queries": queries, "window_days": 7, "source": "search_requests"}
