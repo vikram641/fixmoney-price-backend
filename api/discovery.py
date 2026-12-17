@@ -1,5 +1,7 @@
 from datetime import datetime, timezone
 from db.mongo import snapshot_key
+from api.cities import location_platforms
+from api.platform_health import rate_limit_active
 
 SEEDS = {
     "dairy": ("Amul Milk", "Mother Dairy Milk", "Curd", "Paneer", "Butter", "Cheese", "Ghee", "Buttermilk", "Lassi", "Cream"),
@@ -24,14 +26,13 @@ async def discover_once(db):
     cities = await db.city_configs.find({"enabled": True}).to_list(length=7)
     now = datetime.now(timezone.utc)
     for city in cities:
-        platforms = sorted(p for p in ("blinkit", "zepto", "flipkart")
-                           if city.get("platforms", {}).get(p) is True)
-        if not platforms:
-            continue
         for location in city.get("locations", []):
             if not location.get("enabled"):
                 continue
             pin, lat, lon = (location[k] for k in ("pin", "lat", "lon"))
+            platforms = [p for p in location_platforms(city, location) if p in ("blinkit", "zepto", "flipkart")]
+            if not platforms or any([await rate_limit_active(p) for p in platforms]):
+                continue
             for category, queries in SEEDS.items():
                 for query in queries:
                     key = snapshot_key(query, pin, lat, lon, platforms)
