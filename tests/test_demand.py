@@ -12,14 +12,14 @@ def setup(monkeypatch):
     db.collection_queue.count_documents = AsyncMock(return_value=0)
     db.collection_queue.update_one = AsyncMock(return_value=MagicMock(upserted_id="new"))
     redis = MagicMock()
-    redis.eval = AsyncMock(return_value=1)
+    redis.eval = AsyncMock(side_effect=lambda script, *args: 3 if script == demand.VOTE else 1)
     monkeypatch.setattr(demand.settings, "collection_enabled", True)
     monkeypatch.setattr(demand, "client", lambda: redis)
     return db, redis
 
 def run(db, query="  Amul   Milk ", platforms=None):
     return asyncio.run(demand.admit_demand(db, query, "122001", 28.46, 77.06,
-        platforms if platforms is not None else ["blinkit", "zepto", "flipkart"]))
+        platforms if platforms is not None else ["blinkit", "zepto", "flipkart"], identity="192.0.2.1"))
 
 def test_admission(setup):
     db, redis = setup
@@ -29,7 +29,7 @@ def test_admission(setup):
     assert doc["priority"] == 20
     assert doc["status"] == "PENDING"
     assert doc["source"] == "public_demand"
-    redis.eval.assert_awaited_once()
+    assert redis.eval.await_count == 2
 
 @pytest.mark.parametrize("reason", ["disabled", "low_demand", "duplicate", "queue_full", "budget"])
 def test_denied(setup, reason):
@@ -37,13 +37,14 @@ def test_denied(setup, reason):
     if reason == "disabled":
         db.system_configs.find_one.return_value = None
     elif reason == "low_demand":
-        db.search_popularity.find_one.return_value = {"search_count": 2}
+        redis.eval.side_effect = None
+        redis.eval.return_value = 2
     elif reason == "duplicate":
         db.collection_queue.find_one.return_value = {"status": "DONE"}
     elif reason == "queue_full":
         db.collection_queue.count_documents.return_value = 20
     else:
-        redis.eval.return_value = 0
+        redis.eval.side_effect = [3, 0]
     assert not run(db)
     db.collection_queue.update_one.assert_not_awaited()
 
@@ -63,3 +64,26 @@ def test_redis_unavailable(setup, monkeypatch):
     monkeypatch.setattr(demand, "client", lambda: None)
     assert not run(db)
     db.collection_queue.update_one.assert_not_awaited()
+
+
+def test_missing_identity_denied(setup):
+    db, redis = setup
+    assert not asyncio.run(demand.admit_demand(db, "amul milk", "122001", 28.46, 77.06,
+        ["blinkit", "zepto", "flipkart"]))
+    redis.eval.assert_not_awaited()
+
+
+def test_client_vote_cap_denied(setup):
+    db, redis = setup
+    redis.eval.side_effect = [0]
+    assert not run(db)
+    db.collection_queue.update_one.assert_not_awaited()
+
+
+def test_vote_uses_hashed_identity(setup):
+    db, redis = setup
+    assert run(db)
+    args = redis.eval.call_args_list[0].args
+    assert args[0] == demand.VOTE
+    assert "192.0.2.1" not in str(args)
+    assert len(args[-1]) == 64
