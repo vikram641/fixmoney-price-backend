@@ -534,6 +534,25 @@ class TestAPIEndpoints(unittest.IsolatedAsyncioTestCase):
             res = await client.get("/openapi.json")
             self.assertEqual(res.status_code, 200)
 
+            from api.config import settings
+            if not settings.legacy_alerts_enabled or settings.production_mode:
+                res = await client.get("/alerts")
+                self.assertEqual(res.status_code, 404)
+
+            res = await client.get("/history?name=nonexistent")
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(res.json()["history"], [])
+
+            res = await client.get("/history/products")
+            self.assertEqual(res.status_code, 200)
+            self.assertIsInstance(res.json()["products"], list)
+
+    async def test_legacy_alert_router(self):
+        from fastapi import FastAPI
+        from api.alerts import router
+        legacy_app = FastAPI()
+        legacy_app.include_router(router)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=legacy_app), base_url="http://test") as client:
             res = await client.post(
                 "/alerts",
                 json={
@@ -552,13 +571,6 @@ class TestAPIEndpoints(unittest.IsolatedAsyncioTestCase):
             res = await client.delete(f"/alerts/{created_alert['id']}")
             self.assertEqual(res.status_code, 200)
 
-            res = await client.get("/history?name=nonexistent")
-            self.assertEqual(res.status_code, 200)
-            self.assertEqual(res.json()["history"], [])
-
-            res = await client.get("/history/products")
-            self.assertEqual(res.status_code, 200)
-            self.assertIsInstance(res.json()["products"], list)
 
 
 if __name__ == "__main__":
