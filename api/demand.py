@@ -1,6 +1,7 @@
 """Public demand admission; never performs scraping in the request."""
 import logging
 import hashlib
+from uuid import uuid4
 from datetime import datetime, timezone
 from pymongo.errors import PyMongoError
 from redis.exceptions import RedisError
@@ -36,6 +37,14 @@ return redis.call('SCARD', KEYS[1])
 """
 
 
+RELEASE_LOCK = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
+
+
 async def admit_demand(db, query, pin, lat, lon, platforms, identity=None):
     if not settings.collection_enabled or not identity:
         return False
@@ -47,6 +56,10 @@ async def admit_demand(db, query, pin, lat, lon, platforms, identity=None):
         return False
     if sorted(set(platforms)) != ["blinkit", "flipkart", "zepto"]:
         return False
+    conn = None
+    locked = False
+    owner = uuid4().hex
+    lock_key = "fixmoney:demand:admission-lock:v1"
     try:
         config = await db.system_configs.find_one({"_id": "public_demand"})
         if not config or config.get("enabled") is not True:
@@ -67,6 +80,16 @@ async def admit_demand(db, query, pin, lat, lon, platforms, identity=None):
                                 "fixmoney:demand:client:v2:" + digest, digest)
         if votes < 3:
             return False
+        locked = bool(await conn.set(lock_key, owner, nx=True, ex=120))
+        if not locked:
+            return False
+        # Serialize public admissions and recheck after acquiring the lease.
+        if await db.collection_queue.find_one({"_id": key}):
+            return False
+        if await db.collection_queue.count_documents(
+            {"status": {"$in": ["PENDING", "RUNNING"]}}
+        ) >= 20:
+            return False
         if not await conn.eval(BUDGET, 2, "fixmoney:demand:key:" + key,
                                "fixmoney:demand:budget:v1"):
             return False
@@ -80,3 +103,9 @@ async def admit_demand(db, query, pin, lat, lon, platforms, identity=None):
     except (PyMongoError, RedisError, OSError, ValueError):
         logger.warning("Public demand admission unavailable")
         return False
+    finally:
+        if locked:
+            try:
+                await conn.eval(RELEASE_LOCK, 1, lock_key, owner)
+            except (RedisError, OSError, ValueError):
+                logger.warning("Demand admission lease release unavailable")
