@@ -55,7 +55,7 @@ async def catalog_search(
                     "results": groups, "platform_statuses": [], "cached": False,
                     "source": "mongodb_catalog", "status": "AVAILABLE",
                     "observed_at": observed.isoformat(), "age_seconds": int(age),
-                    "stale": age > 900}
+                    "stale": age > FRESHNESS_SECONDS}
         if settings.collection_enabled and settings.collection_token and compare_digest(x_collection_token, settings.collection_token):
             job = await request_collection(SearchRequest(query=query, pin=pin, lat=lat, lon=lon, platforms=platforms), x_collection_token)
             return {"query": query, "pin": pin, "total_groups": 0, "results": [], **job}
@@ -68,10 +68,13 @@ async def catalog_search(
         observed = observed.replace(tzinfo=timezone.utc)
     age = max(0, (datetime.now(timezone.utc) - observed).total_seconds())
     if age > FRESHNESS_SECONDS:
+        refresh_job = None
+        if settings.collection_enabled and settings.collection_token and compare_digest(x_collection_token, settings.collection_token):
+            refresh_job = await request_collection(SearchRequest(query=query, pin=pin, lat=lat, lon=lon, platforms=platforms), x_collection_token)
         return {**doc["response"], "query": query, "cached": True,
                 "source": source, "status": "STALE_AVAILABLE",
                 "observed_at": observed.isoformat(), "age_seconds": int(age),
-                "stale": True, "comparison_available": False}
+                "stale": True, "comparison_available": False, "refresh_job": refresh_job}
     statuses = doc["response"].get("platform_statuses", [])
     complete = doc.get("complete", all(s["status"] in {"SUCCESS", "DISABLED"} for s in statuses))
     return {**doc["response"], "query": query, "cached": True,
@@ -158,6 +161,14 @@ async def request_collection(request: SearchRequest, x_collection_token: str = H
         "query_key": query, "pin": request.pin, "lat": request.lat, "lon": request.lon,
         "platforms": platforms, "next_attempt": now, "status": "PENDING",
         "attempts": 0, "created_at": now}, "$max": {"priority": 100}}, upsert=True)
+    # Requeue terminal jobs only when their snapshot is stale or missing.
+    fresh = await db.search_snapshots.find_one({"_id": key,
+        "observed_at": {"$gte": now - timedelta(seconds=FRESHNESS_SECONDS)}})
+    if existing and not fresh and existing["status"] in {"DONE", "PARTIAL_DONE", "FAILED"}:
+        if await db.collection_queue.count_documents({"status": {"$in": ["PENDING", "RUNNING"]}}) < 100:
+            await db.collection_queue.update_one({"_id": key, "status": existing["status"],
+                "next_attempt": {"$lte": now}}, {"$set": {"status": "PENDING",
+                "attempts": 0, "recovery_count": 0, "next_attempt": now}})
     job = await db.collection_queue.find_one({"_id": key})
     return {"job_id": key, "status": {"PENDING": "QUEUED", "RUNNING": "COLLECTING", "DONE": "DONE", "FAILED": "COLLECTION_FAILED"}.get(job["status"], job["status"])}
 
