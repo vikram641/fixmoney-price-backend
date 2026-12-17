@@ -1,10 +1,11 @@
 """Public demand admission; never performs scraping in the request."""
 import logging
+import hashlib
 from datetime import datetime, timezone
 from pymongo.errors import PyMongoError
 from redis.exceptions import RedisError
 from api.config import settings
-from api.popularity import normalize_query, day_start
+from api.popularity import normalize_query
 from db.cache import client
 from db.mongo import snapshot_key
 
@@ -20,8 +21,23 @@ return 1
 """
 
 
-async def admit_demand(db, query, pin, lat, lon, platforms):
-    if not settings.collection_enabled:
+# Limit distinct missing-query votes per network identity, not per request.
+VOTE = """
+if redis.call('SISMEMBER', KEYS[1], ARGV[1]) == 1 then
+    return redis.call('SCARD', KEYS[1])
+end
+local n = tonumber(redis.call('GET', KEYS[2]) or '0')
+if n >= 10 then return 0 end
+redis.call('INCR', KEYS[2])
+if n == 0 then redis.call('EXPIRE', KEYS[2], 86400) end
+redis.call('SADD', KEYS[1], ARGV[1])
+if redis.call('SCARD', KEYS[1]) == 1 then redis.call('EXPIRE', KEYS[1], 86400) end
+return redis.call('SCARD', KEYS[1])
+"""
+
+
+async def admit_demand(db, query, pin, lat, lon, platforms, identity=None):
+    if not settings.collection_enabled or not identity:
         return False
     query = normalize_query(query)
     # Reject unusual inputs and noncanonical platform subsets.
@@ -36,12 +52,6 @@ async def admit_demand(db, query, pin, lat, lon, platforms):
         if not config or config.get("enabled") is not True:
             return False
         now = datetime.now(timezone.utc)
-        day = day_start(now)
-        demand = await db.search_popularity.find_one({
-            "_id": snapshot_key(query, pin, lat, lon, [day.isoformat()])
-        })
-        if not demand or demand.get("search_count", 0) < 3:
-            return False
         key = snapshot_key(query, pin, lat, lon, platforms)
         if await db.collection_queue.find_one({"_id": key}):
             return False
@@ -51,6 +61,11 @@ async def admit_demand(db, query, pin, lat, lon, platforms):
             return False
         conn = client()
         if conn is None:
+            return False
+        digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+        votes = await conn.eval(VOTE, 2, "fixmoney:demand:votes:v2:" + key,
+                                "fixmoney:demand:client:v2:" + digest, digest)
+        if votes < 3:
             return False
         if not await conn.eval(BUDGET, 2, "fixmoney:demand:key:" + key,
                                "fixmoney:demand:budget:v1"):
