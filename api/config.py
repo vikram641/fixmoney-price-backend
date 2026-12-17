@@ -1,6 +1,6 @@
 import os
 from pathlib import Path
-from pydantic import model_validator
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -25,6 +25,10 @@ class Settings(BaseSettings):
     mongodb_database: str = "fixmoney"
     redis_url: str | None = None
     redis_catalog_ttl_seconds: int = 60
+    redis_connect_timeout: float = Field(default=5, gt=0, le=30)
+    redis_socket_timeout: float = Field(default=3, gt=0, le=30)
+    redis_max_connections: int = Field(default=10, ge=1, le=100)
+    redis_pool_timeout: float = Field(default=3, gt=0, le=30)
     refresh_enabled: bool = False
     refresh_interval_seconds: int = 1800
     refresh_batch_size: int = 3
