@@ -11,6 +11,7 @@ from api.models import SearchRequest
 from secrets import compare_digest
 from datetime import timedelta
 from api.popularity import record_search
+from api.demand import admit_demand
 
 router = APIRouter(prefix="/v1/products", tags=["catalog"])
 
@@ -62,6 +63,8 @@ async def catalog_search(
         if settings.collection_enabled and settings.collection_token and compare_digest(x_collection_token, settings.collection_token):
             job = await request_collection(SearchRequest(query=query, pin=pin, lat=lat, lon=lon, platforms=platforms), x_collection_token)
             return {"query": query, "pin": pin, "total_groups": 0, "results": [], **job}
+        if not x_collection_token:
+            await admit_demand(db, query, pin, lat, lon, platforms)
         return {"query": query, "pin": pin, "total_groups": 0,
                 "results": [], "platform_statuses": [], "cached": False,
                 "source": "mongodb", "status": "NOT_COLLECTED",
