@@ -27,6 +27,9 @@ async def init_mongo():
     await db.latest_prices.create_index([("listing_id", 1), ("pin", 1)])
     await db.latest_prices.create_index([("pin", 1), ("lat", 1), ("lon", 1)])
     await db.collection_queue.create_index([("next_attempt", 1)])
+    await db.watchlist.create_index([("price_key", 1)])
+    await db.watchlist.create_index([("owner", 1)])
+    await db.watch_events.create_index([("owner", 1), ("created_at", DESCENDING)])
     await db.price_history.create_index([("location_listing_id", 1), ("observed_at", DESCENDING)])
 
 
@@ -103,6 +106,12 @@ async def save_snapshot(response, lat, lon, platforms, retained_times=None):
             UpdateOne({"_id": key}, {"$set": value}, upsert=True)
             for key, value in prices.items()
         ], ordered=False)
+        try:
+            from api.watchlist import evaluate_watches
+            await evaluate_watches(db, prices.keys())
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception("Watch evaluation failed")
     if response.results:
         complete = snapshot_coverage(response.platform_statuses)
         await db.search_snapshots.update_one(
