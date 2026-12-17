@@ -10,6 +10,7 @@ from fastapi import Header
 from api.models import SearchRequest
 from secrets import compare_digest
 from datetime import timedelta
+from api.popularity import record_search
 
 router = APIRouter(prefix="/v1/products", tags=["catalog"])
 
@@ -29,6 +30,8 @@ async def catalog_search(
     access = await location_status(db, pin, lat, lon, platforms)
     if not access['service_available']:
         return {**access, 'query': query, 'pin': pin, 'total_groups': 0, 'results': []}
+    if not x_collection_token:
+        await record_search(db, query, pin, lat, lon)
     key = snapshot_key(query, pin, lat, lon, platforms)
     doc = await read_snapshot(key)
     source = "redis" if doc is not None else "mongodb"
