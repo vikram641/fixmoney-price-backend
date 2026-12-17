@@ -10,6 +10,9 @@ class Settings(BaseSettings):
     app_name: str = "Quick-Commerce Price Comparison"
     app_version: str = "1.0.0"
     debug: bool = False
+    production_mode: bool = False
+    cors_origins: str = ""
+    legacy_alerts_enabled: bool = False
 
     default_pin: str = "110001"
     default_lat: float = 28.4600
@@ -40,6 +43,8 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _sync_database_url(self) -> "Settings":
+        if self.production_mode and (not self.collection_token or len(self.collection_token) < 32 or not self.redis_url or not self.mongodb_uri):
+            raise ValueError("Production requires MongoDB, Redis and a strong collection token")
         if "database_url" not in self.model_fields_set:
             self.database_url = f"sqlite+aiosqlite:///{self.data_dir / 'comparator.db'}"
         return self
