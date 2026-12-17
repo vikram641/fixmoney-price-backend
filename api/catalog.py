@@ -11,7 +11,10 @@ from api.models import SearchRequest
 from secrets import compare_digest
 from datetime import timedelta
 from api.popularity import record_search, normalize_query
-from api.demand import admit_demand
+from api.demand import admit_demand, RELEASE_LOCK
+from db.cache import client
+from uuid import uuid4
+from redis.exceptions import RedisError
 
 router = APIRouter(prefix="/v1/products", tags=["catalog"])
 
@@ -166,24 +169,41 @@ async def request_collection(request: SearchRequest, x_collection_token: str = H
         raise HTTPException(409, detail=access)
     key = snapshot_key(query, request.pin, request.lat, request.lon, platforms)
     now = datetime.now(timezone.utc)
-    existing = await db.collection_queue.find_one({"_id": key})
-    if not existing:
-        if await db.collection_queue.count_documents({"status": {"$in": ["PENDING", "RUNNING"]}}) >= 100:
-            raise HTTPException(429, "Collection queue full")
-    await db.collection_queue.update_one({"_id": key}, {"$setOnInsert": {
-        "query_key": query, "pin": request.pin, "lat": request.lat, "lon": request.lon,
-        "platforms": platforms, "next_attempt": now, "status": "PENDING",
-        "attempts": 0, "created_at": now}, "$max": {"priority": 100}}, upsert=True)
-    # Requeue terminal jobs only when their snapshot is stale or missing.
-    fresh = await db.search_snapshots.find_one({"_id": key,
-        "observed_at": {"$gte": now - timedelta(seconds=FRESHNESS_SECONDS)}})
-    if existing and not fresh and existing["status"] in {"DONE", "PARTIAL_DONE", "FAILED"}:
-        if await db.collection_queue.count_documents({"status": {"$in": ["PENDING", "RUNNING"]}}) < 100:
-            await db.collection_queue.update_one({"_id": key, "status": existing["status"],
-                "next_attempt": {"$lte": now}}, {"$set": {"status": "PENDING",
-                "attempts": 0, "recovery_count": 0, "next_attempt": now}})
-    job = await db.collection_queue.find_one({"_id": key})
-    return {"job_id": key, "status": {"PENDING": "QUEUED", "RUNNING": "COLLECTING", "DONE": "DONE", "FAILED": "COLLECTION_FAILED"}.get(job["status"], job["status"])}
+    conn = client()
+    if conn is None:
+        raise HTTPException(503, "Collection admission unavailable")
+    owner = uuid4().hex
+    lock_key = "fixmoney:demand:admission-lock:v1"
+    try:
+        locked = await conn.set(lock_key, owner, nx=True, ex=120)
+    except (RedisError, OSError, ValueError):
+        raise HTTPException(503, "Collection admission unavailable")
+    if not locked:
+        raise HTTPException(429, "Collection admission busy", headers={"Retry-After": "2"})
+    try:
+        existing = await db.collection_queue.find_one({"_id": key})
+        if not existing:
+            if await db.collection_queue.count_documents({"status": {"$in": ["PENDING", "RUNNING"]}}) >= 100:
+                raise HTTPException(429, "Collection queue full")
+        await db.collection_queue.update_one({"_id": key}, {"$setOnInsert": {
+            "query_key": query, "pin": request.pin, "lat": request.lat, "lon": request.lon,
+            "platforms": platforms, "next_attempt": now, "status": "PENDING",
+            "attempts": 0, "created_at": now}, "$max": {"priority": 100}}, upsert=True)
+        # Requeue terminal jobs only when their snapshot is stale or missing.
+        fresh = await db.search_snapshots.find_one({"_id": key,
+            "observed_at": {"$gte": now - timedelta(seconds=FRESHNESS_SECONDS)}})
+        if existing and not fresh and existing["status"] in {"DONE", "PARTIAL_DONE", "FAILED"}:
+            if await db.collection_queue.count_documents({"status": {"$in": ["PENDING", "RUNNING"]}}) < 100:
+                await db.collection_queue.update_one({"_id": key, "status": existing["status"],
+                    "next_attempt": {"$lte": now}}, {"$set": {"status": "PENDING",
+                    "attempts": 0, "recovery_count": 0, "next_attempt": now}})
+        job = await db.collection_queue.find_one({"_id": key})
+        return {"job_id": key, "status": {"PENDING": "QUEUED", "RUNNING": "COLLECTING", "DONE": "DONE", "FAILED": "COLLECTION_FAILED"}.get(job["status"], job["status"])}
+    finally:
+        try:
+            await conn.eval(RELEASE_LOCK, 1, lock_key, owner)
+        except (RedisError, OSError, ValueError):
+            pass
 
 
 @router.get("/collection/{job_id}")
