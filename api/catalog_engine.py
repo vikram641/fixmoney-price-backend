@@ -2,6 +2,7 @@ import re
 from datetime import datetime, timezone, timedelta
 from api.models import PlatformProduct
 from api.matching import group_products
+from api.relevance import matches_product_intent
 
 
 def tokens(value):
@@ -40,7 +41,7 @@ async def search_listings(db, query, pin, lat, lon, platforms):
     products, times = [], []
     async for row in await db.latest_prices.aggregate(pipeline):
         listing = row["listing"]
-        if not matches(query, listing):
+        if not matches(query, listing) or not matches_product_intent(query, listing.get("name") or ""):
             continue
         products.append(PlatformProduct.model_validate({**listing, **row}))
         observed = row["observed_at"]
