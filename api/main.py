@@ -92,9 +92,9 @@ app.include_router(batch_prices_router)
 @app.middleware("http")
 async def protect_legacy_routes(request, call_next):
     path = request.url.path.rstrip("/")
-    if settings.production_mode and path in {"/search", "/location"}:
+    if settings.production_mode and path in {"/search", "/location", "/history", "/history/products"}:
         token = request.headers.get("x-collection-token", "")
-        if not settings.collection_token or not compare_digest(token, settings.collection_token):
+        if not settings.collection_token or not compare_digest(token.encode("utf-8"), settings.collection_token.encode("utf-8")):
             return JSONResponse({"detail": "Forbidden"}, status_code=403)
     return await call_next(request)
 
@@ -169,7 +169,7 @@ async def get_location() -> LocationResponse:
 
 
 frontend_dist_dir = Path("frontend/dist")
-if (frontend_dist_dir / "assets").is_dir():
+if not settings.production_mode and (frontend_dist_dir / "assets").is_dir():
     app.mount("/assets", StaticFiles(directory=str(frontend_dist_dir / "assets")), name="assets")
 
 if frontend_dist_dir.is_dir() and not settings.production_mode:
