@@ -18,6 +18,10 @@ def policy(method, path):
         return "direct", 3, True
     if method == "POST" and path == "/v1/products/collection":
         return "collection", 5, True
+    if path.startswith("/v1/watchlist/"):
+        return "watchlist", 60 if method == "GET" else 15, True
+    if path.startswith("/v1/savings/"):
+        return "savings", 30, True
     if method == "GET":
         if path == "/v1/products/search":
             return "search", 60, False
