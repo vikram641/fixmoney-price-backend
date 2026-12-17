@@ -10,7 +10,7 @@ from fastapi import Header
 from api.models import SearchRequest
 from secrets import compare_digest
 from datetime import timedelta
-from api.popularity import record_search
+from api.popularity import record_search, normalize_query
 from api.demand import admit_demand
 
 router = APIRouter(prefix="/v1/products", tags=["catalog"])
@@ -34,12 +34,17 @@ async def catalog_search(
         return {**access, 'query': query, 'pin': pin, 'total_groups': 0, 'results': []}
     if not x_collection_token:
         await record_search(db, query, pin, lat, lon)
-    key = snapshot_key(query, pin, lat, lon, platforms)
+    legacy_key = snapshot_key(query, pin, lat, lon, platforms)
+    key = snapshot_key(normalize_query(query), pin, lat, lon, platforms)
     doc = await read_snapshot(key)
     source = "redis" if doc is not None else "mongodb"
     if doc is None:
         try:
             doc = await db.search_snapshots.find_one({"_id": key})
+            if doc is None and legacy_key != key:
+                doc = await db.search_snapshots.find_one({"_id": legacy_key})
+                if doc is not None:
+                    key = legacy_key
         except PyMongoError:
             raise HTTPException(503, "Catalog database unavailable")
         if doc is not None:
@@ -61,7 +66,7 @@ async def catalog_search(
                     "source": "mongodb_catalog", "status": "AVAILABLE",
                     "observed_at": observed.isoformat(), "age_seconds": int(age),
                     "stale": age > FRESHNESS_SECONDS}
-        if settings.collection_enabled and settings.collection_token and compare_digest(x_collection_token, settings.collection_token):
+        if settings.collection_enabled and settings.collection_token and compare_digest(x_collection_token.encode('utf-8'), settings.collection_token.encode('utf-8')):
             job = await request_collection(SearchRequest(query=query, pin=pin, lat=lat, lon=lon, platforms=platforms), x_collection_token)
             return {"query": query, "pin": pin, "total_groups": 0, "results": [], **job}
         if not x_collection_token:
@@ -77,7 +82,7 @@ async def catalog_search(
     age = max(0, (datetime.now(timezone.utc) - observed).total_seconds())
     if age > FRESHNESS_SECONDS:
         refresh_job = None
-        if settings.collection_enabled and settings.collection_token and compare_digest(x_collection_token, settings.collection_token):
+        if settings.collection_enabled and settings.collection_token and compare_digest(x_collection_token.encode('utf-8'), settings.collection_token.encode('utf-8')):
             refresh_job = await request_collection(SearchRequest(query=query, pin=pin, lat=lat, lon=lon, platforms=platforms), x_collection_token)
         return {**doc["response"], "query": query, "cached": True,
                 "source": source, "status": "STALE_AVAILABLE",
@@ -145,9 +150,9 @@ async def autocomplete(query: str = Query(min_length=1, max_length=100),
 async def request_collection(request: SearchRequest, x_collection_token: str = Header(default="")):
     if not settings.collection_enabled or not settings.collection_token:
         raise HTTPException(503, "Collection disabled")
-    if not compare_digest(x_collection_token, settings.collection_token):
+    if not compare_digest(x_collection_token.encode('utf-8'), settings.collection_token.encode('utf-8')):
         raise HTTPException(403, "Forbidden")
-    query = request.query.strip().casefold()
+    query = normalize_query(request.query)
     platforms = sorted(set(request.platforms or ["blinkit", "zepto", "flipkart"]))
     if (not query or len(query) > 100 or not request.pin.isdigit()
             or len(request.pin) != 6 or request.lat is None or request.lon is None
@@ -183,7 +188,7 @@ async def request_collection(request: SearchRequest, x_collection_token: str = H
 
 @router.get("/collection/{job_id}")
 async def collection_status(job_id: str, x_collection_token: str = Header(default="")):
-    if not settings.collection_token or not compare_digest(x_collection_token, settings.collection_token):
+    if not settings.collection_token or not compare_digest(x_collection_token.encode('utf-8'), settings.collection_token.encode('utf-8')):
         raise HTTPException(403, "Forbidden")
     db = database()
     if db is None:
