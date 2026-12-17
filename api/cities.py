@@ -1,6 +1,6 @@
 from fastapi import APIRouter, HTTPException
 from pymongo.errors import PyMongoError
-from db.mongo import database
+from db.mongo import database, snapshot_key
 
 router = APIRouter(prefix="/v1/cities", tags=["cities"])
 CITIES = {"gurugram": "Gurugram", "delhi": "Delhi", "pune": "Pune",
@@ -33,6 +33,12 @@ async def location_status(db, pin, lat, lon, platforms=()):
         return {**result, "status": "LOCATION_DISABLED"}
     if any(not city.get("platforms", {}).get(p) for p in platforms):
         return {**result, "status": "PLATFORM_DISABLED"}
+    if "instamart" in platforms:
+        mapping = await db.instamart_stores.find_one({
+            "_id": snapshot_key("instamart", pin, lat, lon, []),
+            "enabled": True, "verified": True})
+        if not mapping:
+            return {**result, "status": "PLATFORM_DISABLED"}
     return {**result, "status": "AVAILABLE", "service_available": True}
 
 @router.get("")
