@@ -1,4 +1,8 @@
 from datetime import datetime, timezone
+from uuid import uuid4
+from db.cache import client
+from api.demand import RELEASE_LOCK
+from redis.exceptions import RedisError
 from db.mongo import snapshot_key
 from api.cities import location_platforms
 from api.platform_health import rate_limit_active
@@ -38,12 +42,30 @@ async def discover_once(db):
                     key = snapshot_key(query, pin, lat, lon, platforms)
                     if await db.search_snapshots.find_one({"_id": key, "complete": {"$ne": False}}, {"_id": 1}):
                         continue
-                    result = await db.collection_queue.update_one(
+                    conn = client()
+                    if conn is None:
+                        return 0
+                    owner = uuid4().hex
+                    lock_key = "fixmoney:demand:admission-lock:v1"
+                    try:
+                        if not await conn.set(lock_key, owner, nx=True, ex=120):
+                            return 0
+                    except (RedisError, OSError, ValueError):
+                        return 0
+                    try:
+                        if await db.collection_queue.count_documents({"status": {"$in": ["PENDING", "RUNNING"]}}) >= 5:
+                            return 0
+                        result = await db.collection_queue.update_one(
                         {"_id": key}, {"$setOnInsert": {
                             "query_key": query.casefold(), "pin": pin, "lat": lat, "lon": lon,
                             "platforms": platforms, "status": "PENDING", "attempts": 0,
                             "priority": 10, "category": category, "source": "discovery",
                             "created_at": now, "next_attempt": now}}, upsert=True)
-                    if result.upserted_id is not None:
-                        return 1
+                        if result.upserted_id is not None:
+                            return 1
+                    finally:
+                        try:
+                            await conn.eval(RELEASE_LOCK, 1, lock_key, owner)
+                        except (RedisError, OSError, ValueError):
+                            pass
     return 0
