@@ -23,6 +23,7 @@ from api.rate_limit import rate_limit
 from api.platform_health import router as health_router
 from api.watchlist import router as watchlist_router
 from api.savings import router as savings_router
+from api.batch_prices import router as batch_prices_router
 
 logging.basicConfig(
     level=logging.INFO,
@@ -86,6 +87,7 @@ if settings.legacy_alerts_enabled and not settings.production_mode:
     app.include_router(alerts_router)
 app.include_router(watchlist_router)
 app.include_router(savings_router)
+app.include_router(batch_prices_router)
 
 @app.middleware("http")
 async def protect_legacy_routes(request, call_next):
@@ -170,7 +172,7 @@ frontend_dist_dir = Path("frontend/dist")
 if (frontend_dist_dir / "assets").is_dir():
     app.mount("/assets", StaticFiles(directory=str(frontend_dist_dir / "assets")), name="assets")
 
-if frontend_dist_dir.is_dir():
+if frontend_dist_dir.is_dir() and not settings.production_mode:
     @app.get("/{full_path:path}")
     async def serve_frontend(full_path: str):
         base_dir = frontend_dist_dir.resolve()
