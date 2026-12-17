@@ -1,5 +1,9 @@
 import asyncio
 import logging
+from uuid import uuid4
+from db.cache import client
+from api.demand import RELEASE_LOCK
+from redis.exceptions import RedisError
 from datetime import datetime, timedelta, timezone
 
 from api.config import settings
@@ -75,7 +79,25 @@ async def collect_once():
     recovery_minutes = max(15, min(1440, int(policy.get("recovery_minutes", 30))))
     await db.collection_queue.update_many({"status": "RUNNING", "attempts": {"$gte": max_attempts}, "next_attempt": {"$lte": now}}, {"$set": {"status": "FAILED"}})
     if max_recoveries:
-        await db.collection_queue.update_one({"status": {"$in": ["FAILED", "PARTIAL_DONE"]}, "$or": [{"recovery_count": {"$exists": False}}, {"recovery_count": {"$lt": max_recoveries}}], "next_attempt": {"$lte": now - timedelta(minutes=recovery_minutes)}}, {"$set": {"status": "PENDING", "attempts": 0, "next_attempt": now}, "$inc": {"recovery_count": 1}})
+        conn = client()
+        owner = uuid4().hex
+        lock_key = "fixmoney:demand:admission-lock:v1"
+        locked = False
+        try:
+            if conn is not None:
+                locked = bool(await conn.set(lock_key, owner, nx=True, ex=120))
+            if locked and await db.collection_queue.count_documents(
+                {"status": {"$in": ["PENDING", "RUNNING"]}}
+            ) < 100:
+                await db.collection_queue.update_one({"status": {"$in": ["FAILED", "PARTIAL_DONE"]}, "$or": [{"recovery_count": {"$exists": False}}, {"recovery_count": {"$lt": max_recoveries}}], "next_attempt": {"$lte": now - timedelta(minutes=recovery_minutes)}}, {"$set": {"status": "PENDING", "attempts": 0, "next_attempt": now}, "$inc": {"recovery_count": 1}})
+        except (RedisError, OSError, ValueError):
+            logger.warning("Collection recovery admission unavailable")
+        finally:
+            if locked:
+                try:
+                    await conn.eval(RELEASE_LOCK, 1, lock_key, owner)
+                except (RedisError, OSError, ValueError):
+                    logger.warning("Recovery lease release unavailable")
     from pymongo import ReturnDocument
     job = await db.collection_queue.find_one_and_update(
         {"status": {"$in": ["PENDING", "RUNNING"]}, "next_attempt": {"$lte": now},
