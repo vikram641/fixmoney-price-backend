@@ -103,3 +103,20 @@ def test_queue_rechecked_under_lock(setup):
     assert not run(db)
     db.collection_queue.update_one.assert_not_awaited()
     assert redis.eval.call_args.args[0] == demand.RELEASE_LOCK
+
+
+def test_acknowledged_noop_refunds(setup):
+    db, redis = setup
+    db.collection_queue.update_one.return_value = MagicMock(upserted_id=None)
+    assert not run(db)
+    assert [c.args[0] for c in redis.eval.call_args_list] == [
+        demand.VOTE, demand.BUDGET, demand.REFUND, demand.RELEASE_LOCK]
+
+
+def test_ambiguous_write_does_not_refund(setup):
+    from pymongo.errors import NetworkTimeout
+    db, redis = setup
+    db.collection_queue.update_one.side_effect = NetworkTimeout("unknown outcome")
+    assert not run(db)
+    assert [c.args[0] for c in redis.eval.call_args_list] == [
+        demand.VOTE, demand.BUDGET, demand.RELEASE_LOCK]
