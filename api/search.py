@@ -18,7 +18,7 @@ from api.matching import group_products
 from api.geo import geocode_pin
 from scraper.blinkit import BlinkitScraper
 from scraper.zepto import ZeptoScraper, ZeptoAuthRequired
-from scraper.instamart import InstamartScraper
+from scraper.instamart import InstamartScraper, InstamartRateLimited
 from scraper.flipkart import FlipkartScraper
 from scraper.bigbasket import BigBasketScraper
 from db.repository import (
@@ -30,7 +30,7 @@ from db.repository import (
 from api.relevance import filter_relevant_products
 from db.mongo import save_snapshot, database, snapshot_key
 from datetime import datetime, timezone
-from api.platform_health import cooling_down, record_health
+from api.platform_health import cooling_down, record_health, rate_limit_active, record_rate_limit
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["search"])
@@ -71,6 +71,12 @@ async def run_single_scraper(
                 timeout=settings.scraper_timeout_seconds,
             )
             status = "SUCCESS" if products else "EMPTY_OR_UNAVAILABLE"
+        except InstamartRateLimited:
+            status = "RATE_LIMITED"
+            try:
+                await record_rate_limit(scraper_name)
+            except Exception:
+                logger.exception("Rate limit persistence failed")
         except ZeptoAuthRequired:
             status = "AUTH_REQUIRED"
         except asyncio.TimeoutError:
@@ -121,10 +127,14 @@ async def execute_concurrent_search(
 async def _limited_scraper(platform, query, pin, lat, lon):
     async with _platform_slots:
         try:
+            if await rate_limit_active(platform):
+                return [], PlatformStatus(platform=platform, status="RATE_LIMITED", product_count=0, elapsed_ms=0)
             if await cooling_down(platform, pin, lat, lon):
                 return [], PlatformStatus(platform=platform, status="ERROR", product_count=0, elapsed_ms=0)
         except Exception:
             logger.exception("Platform health read failed")
+            if platform == "instamart":
+                return [], PlatformStatus(platform=platform, status="ERROR", product_count=0, elapsed_ms=0)
         products, status = await run_single_scraper(platform, query, pin, lat, lon)
         try:
             await record_health(status, pin, lat, lon)
