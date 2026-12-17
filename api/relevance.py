@@ -112,6 +112,27 @@ def detect_categories(text: str) -> set[str]:
     }
 
 
+
+# Narrow intent rule: named spice blends normally refer to seasoning.
+SPICE_BLEND = re.compile(r"\b(?:rajma|chole|chana|garam|sambhar|sambar|pav bhaji|biryani|chaat|kitchen king)\s+masala\b")
+PREPARED_MEAL = re.compile(r"\b(?:ready to eat|ready to cook|ready meal|instant meal|with (?:jeera )?rice)\b")
+MEAL_REQUEST = re.compile(r"\b(?:ready to eat|ready to cook|ready meal|instant meal|meal|curry|rice)\b")
+
+
+def matches_product_intent(query: str, name: str) -> bool:
+    query_text = normalize_text(query)
+    product_text = normalize_text(name)
+    if SPICE_BLEND.search(query_text) and not MEAL_REQUEST.search(query_text):
+        # Ready-to-cook seasoning mixes are legitimate; only reject those
+        # marked as meals or ready-to-eat, or paired with rice.
+        if PREPARED_MEAL.search(product_text):
+            if re.search(r"\b(?:ready to eat|ready meal|instant meal|with (?:jeera )?rice)\b", product_text):
+                return False
+            if not re.search(r"\b(?:spice|seasoning|powder|mix)\b", product_text):
+                return False
+    return True
+
+
 def is_relevant(
     query: str,
     product: PlatformProduct
@@ -119,6 +140,9 @@ def is_relevant(
 
     query_text = normalize_text(query)
     product_text = normalize_text(product.name)
+
+    if not matches_product_intent(query, product.name):
+        return False
 
     query_brand = extract_brand(query_text)
     product_brand = extract_brand(product_text)
