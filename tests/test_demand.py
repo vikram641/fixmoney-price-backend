@@ -12,6 +12,7 @@ def setup(monkeypatch):
     db.collection_queue.count_documents = AsyncMock(return_value=0)
     db.collection_queue.update_one = AsyncMock(return_value=MagicMock(upserted_id="new"))
     redis = MagicMock()
+    redis.set = AsyncMock(return_value=True)
     redis.eval = AsyncMock(side_effect=lambda script, *args: 3 if script == demand.VOTE else 1)
     monkeypatch.setattr(demand.settings, "collection_enabled", True)
     monkeypatch.setattr(demand, "client", lambda: redis)
@@ -29,7 +30,7 @@ def test_admission(setup):
     assert doc["priority"] == 20
     assert doc["status"] == "PENDING"
     assert doc["source"] == "public_demand"
-    assert redis.eval.await_count == 2
+    assert redis.eval.await_count == 3
 
 @pytest.mark.parametrize("reason", ["disabled", "low_demand", "duplicate", "queue_full", "budget"])
 def test_denied(setup, reason):
@@ -44,7 +45,7 @@ def test_denied(setup, reason):
     elif reason == "queue_full":
         db.collection_queue.count_documents.return_value = 20
     else:
-        redis.eval.side_effect = [3, 0]
+        redis.eval.side_effect = [3, 0, 1]
     assert not run(db)
     db.collection_queue.update_one.assert_not_awaited()
 
@@ -87,3 +88,18 @@ def test_vote_uses_hashed_identity(setup):
     assert args[0] == demand.VOTE
     assert "192.0.2.1" not in str(args)
     assert len(args[-1]) == 64
+
+
+def test_admission_lock_busy(setup):
+    db, redis = setup
+    redis.set.return_value = False
+    assert not run(db)
+    db.collection_queue.update_one.assert_not_awaited()
+
+
+def test_queue_rechecked_under_lock(setup):
+    db, redis = setup
+    db.collection_queue.count_documents.side_effect = [19, 20]
+    assert not run(db)
+    db.collection_queue.update_one.assert_not_awaited()
+    assert redis.eval.call_args.args[0] == demand.RELEASE_LOCK
