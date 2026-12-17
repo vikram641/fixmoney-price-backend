@@ -125,7 +125,13 @@ async def collect_once():
     except Exception:
         logger.exception("Collection failed")
         status = "FAILED" if job["attempts"] >= max_attempts else "PENDING"
-    await db.collection_queue.update_one({"_id": job["_id"]}, {"$set": {"status": status, "next_attempt": datetime.now(timezone.utc) + timedelta(seconds=retry_delay(job["attempts"]))}})
+    # Terminal recovery cooldown is measured from completion, not the claim time.
+    delay = retry_delay(job["attempts"])
+    if status in {"FAILED", "PARTIAL_DONE"}:
+        delay = 0  # recovery_minutes is applied by the recovery selector
+    await db.collection_queue.update_one({"_id": job["_id"], "status": "RUNNING",
+        "attempts": job["attempts"], "next_attempt": job["next_attempt"]},
+        {"$set": {"status": status, "next_attempt": datetime.now(timezone.utc) + timedelta(seconds=delay)}})
     logger.info("Collection finished: %s %s", job["_id"], status)
 
 
