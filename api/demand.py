@@ -13,11 +13,25 @@ from db.mongo import snapshot_key
 logger = logging.getLogger(__name__)
 BUDGET = """
 if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
+local fresh = redis.call('EXISTS', KEYS[2]) == 0
 local n = tonumber(redis.call('GET', KEYS[2]) or '0')
 if n >= 20 then return 0 end
-redis.call('SET', KEYS[1], '1', 'EX', 86400)
+redis.call('SET', KEYS[1], ARGV[1], 'EX', 86400)
 redis.call('INCR', KEYS[2])
-if n == 0 then redis.call('EXPIRE', KEYS[2], 86400) end
+if fresh then
+    redis.call('EXPIRE', KEYS[2], 86400)
+    redis.call('SET', KEYS[3], ARGV[1], 'EX', 86400)
+end
+return redis.call('GET', KEYS[3]) or 'legacy'
+"""
+
+REFUND = """
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+if redis.call('GET', KEYS[3]) ~= ARGV[2] then return 0 end
+local n = tonumber(redis.call('GET', KEYS[2]) or '0')
+if n <= 0 then return 0 end
+redis.call('DECR', KEYS[2])
+redis.call('DEL', KEYS[1])
 return 1
 """
 
@@ -90,8 +104,10 @@ async def admit_demand(db, query, pin, lat, lon, platforms, identity=None):
             {"status": {"$in": ["PENDING", "RUNNING"]}}
         ) >= 20:
             return False
-        if not await conn.eval(BUDGET, 2, "fixmoney:demand:key:" + key,
-                               "fixmoney:demand:budget:v1"):
+        budget_keys = ("fixmoney:demand:key:" + key,
+                       "fixmoney:demand:budget:v1", "fixmoney:demand:budget-window:v1")
+        window = await conn.eval(BUDGET, 3, *budget_keys, owner)
+        if not window:
             return False
         result = await db.collection_queue.update_one({"_id": key}, {
             "$setOnInsert": {"query_key": query, "pin": pin, "lat": lat,
@@ -99,7 +115,11 @@ async def admit_demand(db, query, pin, lat, lon, platforms, identity=None):
                 "next_attempt": now, "status": "PENDING", "attempts": 0,
                 "created_at": now, "priority": 20, "source": "public_demand"}
         }, upsert=True)
-        return result.upserted_id is not None
+        if result.upserted_id is not None:
+            return True
+        # Acknowledged no-op: safe to refund only our own reservation in the same window.
+        await conn.eval(REFUND, 3, *budget_keys, owner, window)
+        return False
     except (PyMongoError, RedisError, OSError, ValueError):
         logger.warning("Public demand admission unavailable")
         return False
