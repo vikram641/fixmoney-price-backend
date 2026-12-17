@@ -41,7 +41,7 @@ async def eligible_snapshots(db, policy, now, limit):
                     "$or": [{"refresh_attempted_at": {"$exists": False}},
                             {"refresh_attempted_at": {"$lte": now - timedelta(seconds=minimum)}}]}},
         {"$lookup": {"from": "search_popularity", "let": {
-            "q": {"$reduce": {"input": {"$regexFindAll": {"input": "$query_key", "regex": r"\S+"}}, "initialValue": "", "in": {"$concat": ["$value", {"$cond": [{"$eq": ["$value", ""]}, "", " "]}, "$this.match"]}}}, "p": "$pin", "a": "$lat", "o": "$lon"},
+            "q": {"$reduce": {"input": {"$regexFindAll": {"input": "$query_key", "regex": r"\S+"}}, "initialValue": "", "in": {"$concat": ["$$value", {"$cond": [{"$eq": ["$$value", ""]}, "", " "]}, "$$this.match"]}}}, "p": "$pin", "a": "$lat", "o": "$lon"},
             "pipeline": [{"$match": {"day": {"$gte": day - timedelta(days=6), "$lte": day},
                 "$expr": {"$and": [{"$eq": ["$query_key", "$$q"]}, {"$eq": ["$pin", "$$p"]},
                                    {"$eq": ["$lat", "$$a"]}, {"$eq": ["$lon", "$$o"]}]}}},
