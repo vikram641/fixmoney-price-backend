@@ -10,6 +10,7 @@ from api.load_control import worker_config, can_collect, retry_delay
 from api.discovery import discover_once
 from api.catalog_engine import FRESHNESS_SECONDS
 from api.platform_health import rate_limit_active
+from api.refresh_policy import RefreshPolicy, eligible_snapshots
 
 logger = logging.getLogger(__name__)
 
@@ -19,15 +20,16 @@ async def refresh_once(config=None):
     if db is None:
         return
     config = config or await worker_config(db, settings.refresh_interval_seconds, settings.refresh_batch_size)
-    cutoff = datetime.now(timezone.utc) - timedelta(seconds=min(config.refresh_interval_seconds, FRESHNESS_SECONDS))
+    now = datetime.now(timezone.utc)
+    policy = RefreshPolicy.model_validate(await db.system_configs.find_one({"_id": "refresh_policy"}) or {})
     limit = config.refresh_batch_size
-    docs = await db.search_snapshots.find({
-        "observed_at": {"$lte": cutoff},
-        "$or": [{"refresh_attempted_at": {"$exists": False}},
-                {"refresh_attempted_at": {"$lte": cutoff}}],
-    }).sort("observed_at", 1).limit(limit).to_list(length=limit)
+    docs = await eligible_snapshots(db, policy, now, limit * 5)
+    completed = 0
     logger.info("Refresh cycle: %s eligible snapshots", len(docs))
     for doc in docs:
+        if completed >= limit:
+            break
+        cutoff = now - timedelta(seconds=doc['interval'])
         if not await can_collect(config):
             break
         if settings.collection_enabled and await db.collection_queue.find_one({'status': 'PENDING', 'priority': {'$gte': 100}, 'next_attempt': {'$lte': datetime.now(timezone.utc)}}):
@@ -39,12 +41,13 @@ async def refresh_once(config=None):
         if any([await rate_limit_active(p) for p in doc['platforms']]):
             continue
         claimed = await db.search_snapshots.update_one(
-            {"_id": doc["_id"], "$or": [
+            {"_id": doc["_id"], "observed_at": {"$lte": cutoff}, "$or": [
                 {"refresh_attempted_at": {"$exists": False}},
                 {"refresh_attempted_at": {"$lte": cutoff}}]},
             {"$set": {"refresh_attempted_at": datetime.now(timezone.utc)}})
         if not claimed.modified_count:
             continue
+        completed += 1
         try:
             result = await execute_concurrent_search(
                 query=doc["query_key"], pin=doc["pin"],
@@ -112,7 +115,7 @@ async def run_refresh_cycle():
                 delay = config.poll_seconds
                 if await can_collect(config):
                     await collect_once()
-                    if asyncio.get_running_loop().time() - last_refresh >= min(config.refresh_interval_seconds, FRESHNESS_SECONDS):
+                    if asyncio.get_running_loop().time() - last_refresh >= min(config.refresh_interval_seconds, 300):
                         await refresh_once(config)
                         last_refresh = asyncio.get_running_loop().time()
                     if settings.collection_enabled and await can_collect(config):
