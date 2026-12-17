@@ -262,7 +262,7 @@ async def _execute_search(
 @router.post("/search", response_model=SearchResponse)
 async def search_products(request: SearchRequest) -> SearchResponse:
     return await execute_concurrent_search(
-        query=request.query,
+        query=" ".join(request.query.casefold().split()),
         pin=request.pin,
         lat=request.lat,
         lon=request.lon,
