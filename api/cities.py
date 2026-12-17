@@ -16,6 +16,17 @@ async def seed_cities(db):
                            "enabled": True}] if key == "gurugram" else []
         }}, upsert=True)
 
+def location_platforms(city, location):
+    # Legacy default applies only to the original configured location.
+    allowed = location.get("platforms")
+    if allowed is None:
+        if (city.get("_id"), location.get("pin"), location.get("lat"), location.get("lon")) == ("gurugram", "122001", 28.46, 77.06):
+            allowed = ["blinkit", "zepto", "flipkart"]
+        else:
+            allowed = []
+    return sorted(p for p in allowed if city.get("platforms", {}).get(p) is True)
+
+
 async def location_status(db, pin, lat, lon, platforms=()):
     try:
         city = await db.city_configs.find_one({"_id": {"$in": list(CITIES)},
@@ -27,11 +38,11 @@ async def location_status(db, pin, lat, lon, platforms=()):
     result = {"city": city["name"], "service_available": False}
     if not city.get("enabled"):
         return {**result, "status": "CITY_DISABLED"}
-    if not any(loc.get("enabled") and loc["pin"] == pin and
-               loc.get("lat") == lat and loc.get("lon") == lon
-               for loc in city.get("locations", [])):
+    location = next((loc for loc in city.get("locations", []) if loc.get("enabled") and loc["pin"] == pin and loc.get("lat") == lat and loc.get("lon") == lon), None)
+    if location is None:
         return {**result, "status": "LOCATION_DISABLED"}
-    if any(not city.get("platforms", {}).get(p) for p in platforms):
+    allowed = location_platforms(city, location)
+    if any(p not in allowed for p in platforms):
         return {**result, "status": "PLATFORM_DISABLED"}
     if "instamart" in platforms:
         mapping = await db.instamart_stores.find_one({
@@ -39,7 +50,7 @@ async def location_status(db, pin, lat, lon, platforms=()):
             "enabled": True, "verified": True})
         if not mapping:
             return {**result, "status": "PLATFORM_DISABLED"}
-    return {**result, "status": "AVAILABLE", "service_available": True}
+    return {**result, "status": "AVAILABLE", "service_available": True, "available_platforms": allowed}
 
 @router.get("")
 async def cities():
