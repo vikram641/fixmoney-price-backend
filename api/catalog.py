@@ -140,7 +140,7 @@ async def request_collection(request: SearchRequest, x_collection_token: str = H
     platforms = sorted(set(request.platforms or ["blinkit", "zepto", "flipkart"]))
     if (not query or len(query) > 100 or not request.pin.isdigit()
             or len(request.pin) != 6 or request.lat is None or request.lon is None
-            or not set(platforms) <= {"blinkit", "zepto", "flipkart"}):
+            or not set(platforms) <= {"blinkit", "zepto", "flipkart", "instamart"}):
         raise HTTPException(422, "Invalid collection request")
     db = database()
     if db is None:
