@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from pymongo.errors import PyMongoError
 from db.mongo import database, snapshot_key
 from db.cache import read_snapshot, write_snapshot
@@ -18,6 +18,7 @@ router = APIRouter(prefix="/v1/products", tags=["catalog"])
 
 @router.get("/search")
 async def catalog_search(
+    request: Request,
     query: str = Query(min_length=1, max_length=200),
     pin: str = Query(pattern=r"^[0-9]{6}$"),
     lat: float = Query(ge=-90, le=90),
@@ -64,7 +65,8 @@ async def catalog_search(
             job = await request_collection(SearchRequest(query=query, pin=pin, lat=lat, lon=lon, platforms=platforms), x_collection_token)
             return {"query": query, "pin": pin, "total_groups": 0, "results": [], **job}
         if not x_collection_token:
-            await admit_demand(db, query, pin, lat, lon, platforms)
+            await admit_demand(db, query, pin, lat, lon, platforms,
+                               identity=request.client.host if request.client else None)
         return {"query": query, "pin": pin, "total_groups": 0,
                 "results": [], "platform_statuses": [], "cached": False,
                 "source": "mongodb", "status": "NOT_COLLECTED",
