@@ -8,6 +8,8 @@ from api.search import execute_concurrent_search
 from db.mongo import database
 from api.load_control import worker_config, can_collect, retry_delay
 from api.discovery import discover_once
+from api.catalog_engine import FRESHNESS_SECONDS
+from api.platform_health import rate_limit_active
 
 logger = logging.getLogger(__name__)
 
@@ -17,7 +19,7 @@ async def refresh_once(config=None):
     if db is None:
         return
     config = config or await worker_config(db, settings.refresh_interval_seconds, settings.refresh_batch_size)
-    cutoff = datetime.now(timezone.utc) - timedelta(seconds=config.refresh_interval_seconds)
+    cutoff = datetime.now(timezone.utc) - timedelta(seconds=min(config.refresh_interval_seconds, FRESHNESS_SECONDS))
     limit = config.refresh_batch_size
     docs = await db.search_snapshots.find({
         "observed_at": {"$lte": cutoff},
@@ -34,6 +36,8 @@ async def refresh_once(config=None):
         if not access['service_available']:
             logger.info('Refresh skipped: %s %s', doc['query_key'], access['status'])
             continue
+        if any([await rate_limit_active(p) for p in doc['platforms']]):
+            continue
         claimed = await db.search_snapshots.update_one(
             {"_id": doc["_id"], "$or": [
                 {"refresh_attempted_at": {"$exists": False}},
@@ -45,7 +49,7 @@ async def refresh_once(config=None):
             result = await execute_concurrent_search(
                 query=doc["query_key"], pin=doc["pin"],
                 lat=doc["lat"], lon=doc["lon"],
-                platforms=doc["platforms"], force_refresh=True)
+                platforms=doc["platforms"], force_refresh=True, retry_partial=True)
             logger.info("Scheduled refresh: %s groups; platforms=%s", result.total_groups, [s.model_dump() for s in result.platform_statuses])
         except Exception:
             logger.exception("Scheduled refresh failed")
@@ -80,6 +84,11 @@ async def collect_once():
     if not access['service_available']:
         await db.collection_queue.update_one({'_id': job['_id']}, {'$set': {'status': 'PENDING'}, '$inc': {'attempts': -1}})
         return
+    if any([await rate_limit_active(p) for p in job["platforms"]]):
+        await db.collection_queue.update_one({"_id": job["_id"]}, {"$set": {
+            "status": "PENDING", "next_attempt": now + timedelta(minutes=5)},
+            "$inc": {"attempts": -1}})
+        return
     try:
         await execute_concurrent_search(query=job["query_key"], pin=job["pin"],
             lat=job["lat"], lon=job["lon"], platforms=job["platforms"], force_refresh=True, retry_partial=True)
@@ -103,7 +112,7 @@ async def run_refresh_cycle():
                 delay = config.poll_seconds
                 if await can_collect(config):
                     await collect_once()
-                    if asyncio.get_running_loop().time() - last_refresh >= config.refresh_interval_seconds:
+                    if asyncio.get_running_loop().time() - last_refresh >= min(config.refresh_interval_seconds, FRESHNESS_SECONDS):
                         await refresh_once(config)
                         last_refresh = asyncio.get_running_loop().time()
                     if settings.collection_enabled and await can_collect(config):
