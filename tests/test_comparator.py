@@ -281,6 +281,7 @@ class TestScraperParsers(unittest.TestCase):
                                                 "isAvail": True,
                                                 "variations": [
                                                     {
+                                                        "skuId": "test-butter-100g",
                                                         "displayName": "Amul Butter 100g",
                                                         "price": {"offerPrice": {"units": 55, "nanos": 0}},
                                                         "quantityDescription": "100g",
@@ -300,6 +301,15 @@ class TestScraperParsers(unittest.TestCase):
         self.assertEqual(len(results), 1)
         self.assertEqual(results[0].platform, "instamart")
         self.assertEqual(results[0].price, 55.0)
+        self.assertTrue(results[0].listing_id)
+        items = payload["data"]["cards"][0]["card"]["card"]["gridElements"]["infoWithStyle"]["items"]
+        variants = items[0]["variations"]
+        variants.append(dict(variants[0]))
+        self.assertEqual(len(parse_search(payload)), 1)
+        variants.append({**variants[0], "skuId": "test-butter-200g", "quantityDescription": "200g"})
+        parsed = parse_search(payload)
+        self.assertEqual(len(parsed), 2)
+        self.assertNotEqual(parsed[0].listing_id, parsed[1].listing_id)
 
     def test_flipkart_parser(self):
         payload = {
