@@ -6,7 +6,8 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
+from secrets import compare_digest
 from api.config import settings, init_dirs
 from api.models import HealthResponse, LocationUpdateRequest, LocationResponse
 from api.search import router as search_router, close_all_scrapers
@@ -38,7 +39,7 @@ async def lifespan(app: FastAPI):
         await init_mongo()
         if database() is not None:
             await seed_cities(database())
-        alert_task = asyncio.create_task(run_alerts_check_cycle())
+        alert_task = asyncio.create_task(run_alerts_check_cycle()) if settings.legacy_alerts_enabled and not settings.production_mode else None
         refresh_task = (asyncio.create_task(run_refresh_cycle())
                         if settings.refresh_enabled else None)
         try:
@@ -47,11 +48,9 @@ async def lifespan(app: FastAPI):
             if refresh_task is not None:
                 refresh_task.cancel()
                 await asyncio.gather(refresh_task, return_exceptions=True)
-            alert_task.cancel()
-            try:
-                await alert_task
-            except asyncio.CancelledError:
-                pass
+            if alert_task is not None:
+                alert_task.cancel()
+                await asyncio.gather(alert_task, return_exceptions=True)
             await close_all_scrapers()
     finally:
         try:
@@ -64,13 +63,16 @@ app = FastAPI(
     title=settings.app_name,
     version=settings.app_version,
     lifespan=lifespan,
+    docs_url=None if settings.production_mode else '/docs',
+    redoc_url=None if settings.production_mode else '/redoc',
+    openapi_url=None if settings.production_mode else '/openapi.json',
 )
 
 app.middleware("http")(rate_limit)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[o.strip() for o in settings.cors_origins.split(",") if o.strip() and o.strip() != "*"] if settings.production_mode else ["*"],
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -80,9 +82,20 @@ app.include_router(search_router)
 app.include_router(catalog_router)
 app.include_router(cities_router)
 app.include_router(health_router)
-app.include_router(alerts_router)
+if settings.legacy_alerts_enabled and not settings.production_mode:
+    app.include_router(alerts_router)
 app.include_router(watchlist_router)
 app.include_router(savings_router)
+
+@app.middleware("http")
+async def protect_legacy_routes(request, call_next):
+    path = request.url.path.rstrip("/")
+    if settings.production_mode and path in {"/search", "/location"}:
+        token = request.headers.get("x-collection-token", "")
+        if not settings.collection_token or not compare_digest(token, settings.collection_token):
+            return JSONResponse({"detail": "Forbidden"}, status_code=403)
+    return await call_next(request)
+
 
 location_file = settings.data_dir / "location.json"
 current_location_lock = asyncio.Lock()
