@@ -4,6 +4,7 @@ from api.popularity import normalize_query, day_start
 
 
 class RefreshPolicy(BaseModel):
+    priority_boost_seconds: int = Field(21600, ge=0, le=86400)
     trending_count: int = Field(100, ge=1)
     popular_count: int = Field(30, ge=1)
     frequent_count: int = Field(10, ge=1)
@@ -36,11 +37,11 @@ async def eligible_snapshots(db, policy, now, limit):
     day = day_start(now)
     minimum = policy.trending_seconds
     cursor = await db.search_snapshots.aggregate([
-        {"$match": {"observed_at": {"$lte": now - timedelta(seconds=minimum)},
+        {"$match": {"$and": [{"$or": [{"refresh_deferred_until": {"$exists": False}}, {"refresh_deferred_until": {"$lte": now}}]}], "observed_at": {"$lte": now - timedelta(seconds=minimum)},
                     "$or": [{"refresh_attempted_at": {"$exists": False}},
                             {"refresh_attempted_at": {"$lte": now - timedelta(seconds=minimum)}}]}},
         {"$lookup": {"from": "search_popularity", "let": {
-            "q": {"$trim": {"input": "$query_key"}}, "p": "$pin", "a": "$lat", "o": "$lon"},
+            "q": {"$reduce": {"input": {"$regexFindAll": {"input": "$query_key", "regex": r"\S+"}}, "initialValue": "", "in": {"$concat": ["$value", {"$cond": [{"$eq": ["$value", ""]}, "", " "]}, "$this.match"]}}}, "p": "$pin", "a": "$lat", "o": "$lon"},
             "pipeline": [{"$match": {"day": {"$gte": day - timedelta(days=6), "$lte": day},
                 "$expr": {"$and": [{"$eq": ["$query_key", "$$q"]}, {"$eq": ["$pin", "$$p"]},
                                    {"$eq": ["$lat", "$$a"]}, {"$eq": ["$lon", "$$o"]}]}}},
@@ -54,7 +55,8 @@ async def eligible_snapshots(db, policy, now, limit):
             "default": policy.low_seconds}}}},
         {"$set": {"due_at": {"$add": [{"$max": ["$observed_at", {"$ifNull": ["$refresh_attempted_at", "$observed_at"]}]}, {"$multiply": ["$interval", 1000]}]}}},
         {"$match": {"due_at": {"$lte": now}}},
-        {"$sort": {"due_at": 1, "search_count": -1, "_id": 1}},
+        {"$set": {"priority_due_at": {"$subtract": ["$due_at", {"$multiply": [1000, policy.priority_boost_seconds, {"$min": [1, {"$divide": ["$search_count", policy.trending_count]}]}]}]}}},
+        {"$sort": {"priority_due_at": 1, "due_at": 1, "_id": 1}},
         {"$limit": limit},
         {"$project": {"response": 0, "demand": 0}},
     ])
