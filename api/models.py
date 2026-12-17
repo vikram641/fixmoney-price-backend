@@ -45,7 +45,7 @@ class GroupedProduct(BaseModel):
 
 class PlatformStatus(BaseModel):
     platform: str
-    status: Literal['SUCCESS', 'EMPTY_OR_UNAVAILABLE', 'TIMEOUT', 'AUTH_REQUIRED', 'ERROR', 'DISABLED', 'UNKNOWN_PLATFORM']
+    status: Literal['SUCCESS', 'EMPTY_OR_UNAVAILABLE', 'TIMEOUT', 'AUTH_REQUIRED', 'RATE_LIMITED', 'ERROR', 'DISABLED', 'UNKNOWN_PLATFORM']
     product_count: int = 0
     elapsed_ms: int = 0
 
