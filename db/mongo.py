@@ -106,8 +106,12 @@ async def save_snapshot(response, lat, lon, platforms, retained_times=None, coll
             async def persist(transaction):
                 # Write the queue document in the same transaction so a
                 # concurrent reclaim conflicts with this transaction.
-                result = await db.collection_queue.update_one(
-                    {**claim, "next_attempt": {"$gt": datetime.now(timezone.utc)}},
+                owner = dict(claim)
+                scheduled = owner.pop("scheduled_refresh", False)
+                collection = db.search_snapshots if scheduled else db.collection_queue
+                expiry = "refresh_lease_until" if scheduled else "next_attempt"
+                result = await collection.update_one(
+                    {**owner, expiry: {"$gt": datetime.now(timezone.utc)}},
                     {"$inc": {"persist_revision": 1}}, session=transaction)
                 if not result.matched_count:
                     raise CollectionLeaseLost("Collection lease lost before persistence")
