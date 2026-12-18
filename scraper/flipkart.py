@@ -12,12 +12,40 @@ UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML,
 HEADERS = {"X-User-Agent": f"{UA} FKUA/website/42/website/Desktop", "User-Agent": UA, "Origin": "https://www.flipkart.com"}
 
 
+class FlipkartRateLimited(RuntimeError):
+    pass
+
+
+class FlipkartAuthRequired(RuntimeError):
+    pass
+
+
+def validate_response(payload: dict, *, search: bool = False) -> None:
+    if not isinstance(payload, dict) or not payload:
+        raise RuntimeError("Flipkart empty or invalid response")
+    response = payload.get("RESPONSE") or {}
+    redirect = ((response.get("pageMeta") or {}).get("redirectionObject") or {})
+    codes = {str(payload.get("ERROR_CODE")), str(payload.get("statusCode")),
+             str(response.get("statusCode")), str(redirect.get("statusCode"))}
+    if "429" in codes:
+        raise FlipkartRateLimited("Flipkart rate limited")
+    if "401" in codes:
+        raise FlipkartAuthRequired("Flipkart authentication required")
+    if codes & {"302", "403"}:
+        raise RuntimeError("Flipkart redirect or access denied; availability unknown")
+    if payload.get("ERROR_CODE") not in (None, 0, "0"):
+        raise RuntimeError("Flipkart application error")
+    if search and not isinstance(response.get("slots"), list):
+        raise RuntimeError("Flipkart missing search slots")
+
+
 def _safe_float(val) -> float | None:
     if val in (None, ""):
         return None
     try:
         clean = str(val).replace("₹", "").replace(",", "").strip()
-        return float(clean)
+        number = float(clean)
+        return number if math.isfinite(number) and number >= 0 else None
     except (ValueError, TypeError):
         return None
 
@@ -54,7 +82,7 @@ def parse_page(payload: dict) -> list[PlatformProduct]:
                     in_stock=(value.get("availability") or {}).get("displayState", "IN_STOCK") == "IN_STOCK",
                     product_url=f"https://www.flipkart.com{base_url}" if base_url else None,
                     image_url=_image((value.get("media") or {}).get("images") or []),
-                    eta="10-15 mins",
+                    eta=None,
                 )
             )
     return products
@@ -78,6 +106,10 @@ class FlipkartScraper(BaseScraper):
         for _ in range(2):
             r = await client.post(f"https://{self._dc}.rome.api.flipkart.com/api/4/{path}", json=body)
             logger.info("Flipkart endpoint: %s | HTTP Status: %s",path,r.status_code)
+            if r.status_code == 429:
+                raise FlipkartRateLimited("Flipkart rate limited")
+            if r.status_code == 401:
+                raise FlipkartAuthRequired("Flipkart authentication required")
             try:
                 data = r.json() if r.content else {}
             except Exception:
@@ -87,6 +119,7 @@ class FlipkartScraper(BaseScraper):
                 self._dc = data["META_INFO"]["dcInfo"]["id"]
                 continue
             r.raise_for_status()
+            validate_response(data)
             return data
         raise RuntimeError("Flipkart data-centre redirect loop")
 
@@ -124,9 +157,7 @@ class FlipkartScraper(BaseScraper):
                         "requestContext": {"type": "BROWSE_PAGE", "ssid": "", "sqid": ""},
                     },
                 )
-                redirect = (((payload.get('RESPONSE') or {}).get('pageMeta') or {}).get('redirectionObject') or {})
-                if redirect.get('statusCode') == 302:
-                    raise RuntimeError('Flipkart returned application redirect (302); product availability unknown')
+                validate_response(payload, search=True)
                 products = parse_page(payload)
                 if not products:
                     response = payload.get('RESPONSE') or {}
@@ -134,6 +165,9 @@ class FlipkartScraper(BaseScraper):
                     redirect = meta.get('redirectionObject') or {}
                     slots = response.get('slots') or []
                     logger.warning('Flipkart empty diagnostics: root_keys=%s response_keys=%s redirect_status=%s slots=%s widget_data_keys=%s', list(payload), list(response), redirect.get('statusCode'), len(slots), [list(((slot.get('widget') or {}).get('data') or {})) for slot in slots[:10]])
+
+                if not products:
+                    raise RuntimeError("Flipkart empty search response; availability unconfirmed")
 
                 logger.info(
                     "Flipkart: %s products extracted",
@@ -150,4 +184,5 @@ class FlipkartScraper(BaseScraper):
         if self._client is not None:
             await self._client.aclose()
             self._client = None
+        self._located = None
         await super().close_context()
