@@ -4,6 +4,7 @@ import logging
 import time
 from fastapi import APIRouter, HTTPException
 from api.scrape_lease import run_with_scrape_lease, ScrapeLeaseUnavailable
+from api.direct_lease import run_direct_owned
 from api.config import settings
 from api.models import (
     SearchRequest,
@@ -129,10 +130,16 @@ async def execute_concurrent_search(
             lat, lon = await resolve_lat_lon(pin, lat, lon)
         identity = snapshot_key(" ".join(query.casefold().split()), pin, lat, lon,
                                 platforms if platforms is not None else list(SCRAPERS))
-        return await run_with_scrape_lease(
-            identity,
-            lambda: _execute_search(query, pin, lat, lon, platforms, force_refresh, retry_partial,
-                                    location_resolved=True))
+        async def operation():
+            return await _execute_search(query, pin, lat, lon, platforms, force_refresh, retry_partial,
+                                         location_resolved=True)
+
+        async def coordinated():
+            if collection_claim.get() is not None or not settings.production_mode:
+                return await operation()
+            return await run_direct_owned(identity, operation)
+
+        return await run_with_scrape_lease(identity, coordinated)
 
 
 async def _limited_scraper(platform, query, pin, lat, lon):
