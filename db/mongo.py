@@ -112,7 +112,8 @@ async def save_snapshot(response, lat, lon, platforms, retained_times=None):
         ], ordered=False)
         try:
             from api.watchlist import evaluate_watches
-            await evaluate_watches(db, prices.keys())
+            if not settings.production_mode or settings.internal_watchlist_enabled:
+                await evaluate_watches(db, prices.keys())
         except Exception:
             import logging
             logging.getLogger(__name__).exception("Watch evaluation failed")
