@@ -2,7 +2,8 @@ import asyncio
 import json
 import logging
 import time
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
+from api.scrape_lease import run_with_scrape_lease, ScrapeLeaseUnavailable
 from api.config import settings
 from api.models import (
     SearchRequest,
@@ -121,7 +122,13 @@ async def execute_concurrent_search(
     retry_partial: bool = False,
 ) -> SearchResponse:
     async with _search_lock:
-        return await _execute_search(query, pin, lat, lon, platforms, force_refresh, retry_partial)
+        lat, lon = await resolve_lat_lon(pin, lat, lon)
+        identity = snapshot_key(" ".join(query.casefold().split()), pin, lat, lon,
+                                platforms if platforms is not None else list(SCRAPERS))
+        return await run_with_scrape_lease(
+            identity,
+            lambda: _execute_search(query, pin, lat, lon, platforms, force_refresh, retry_partial,
+                                    location_resolved=True))
 
 
 async def _limited_scraper(platform, query, pin, lat, lon):
@@ -151,8 +158,10 @@ async def _execute_search(
     platforms: list[str] | None = None,
     force_refresh: bool = False,
     retry_partial: bool = False,
+    location_resolved: bool = False,
 ) -> SearchResponse:
-    lat, lon = await resolve_lat_lon(pin, lat, lon)
+    if not location_resolved:
+        lat, lon = await resolve_lat_lon(pin, lat, lon)
     normalized_query = query.strip().lower()
     cache_key = f"{normalized_query}:{pin}:{lat}:{lon}:{sorted(set(platforms)) if platforms is not None else 'all'}"
 
@@ -271,13 +280,16 @@ async def _execute_search(
 
 @router.post("/search", response_model=SearchResponse)
 async def search_products(request: SearchRequest) -> SearchResponse:
-    return await execute_concurrent_search(
-        query=" ".join(request.query.casefold().split()),
-        pin=request.pin,
-        lat=request.lat,
-        lon=request.lon,
-        platforms=request.platforms,
-    )
+    try:
+        return await execute_concurrent_search(
+            query=" ".join(request.query.casefold().split()),
+            pin=request.pin,
+            lat=request.lat,
+            lon=request.lon,
+            platforms=request.platforms,
+        )
+    except ScrapeLeaseUnavailable as exc:
+        raise HTTPException(503, str(exc), headers={"Retry-After": "5"}) from exc
 
 
 @router.get("/history", response_model=PriceHistoryResponse)
