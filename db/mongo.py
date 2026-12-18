@@ -180,13 +180,6 @@ async def _persist_snapshot(db, response, lat, lon, platforms, retained_times, c
             UpdateOne({"_id": key}, monotonic_update(value, "observed_at"), upsert=True)
             for key, value in prices.items()
         ], ordered=False, **options)
-        try:
-            from api.watchlist import evaluate_watches
-            if not settings.production_mode or settings.internal_watchlist_enabled:
-                await evaluate_watches(db, prices.keys())
-        except Exception:
-            import logging
-            logging.getLogger(__name__).exception("Watch evaluation failed")
     if response.results:
         complete = snapshot_coverage(response.platform_statuses)
         await db.search_snapshots.update_one(
