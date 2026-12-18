@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from api.config import settings
 from api.cities import location_status
 from api.search import execute_concurrent_search
-from db.mongo import database
+from db.mongo import database, collection_claim
 from api.load_control import worker_config, can_collect, retry_delay
 from api.discovery import discover_once
 from api.catalog_engine import FRESHNESS_SECONDS
@@ -131,8 +131,12 @@ async def collect_once():
                 raise RuntimeError("Collection lease lost")
 
     async def collect_owned():
-        await execute_concurrent_search(query=job["query_key"], pin=job["pin"],
-            lat=job["lat"], lon=job["lon"], platforms=job["platforms"], force_refresh=True, retry_partial=True)
+        token = collection_claim.set(claim)
+        try:
+            await execute_concurrent_search(query=job["query_key"], pin=job["pin"],
+                lat=job["lat"], lon=job["lon"], platforms=job["platforms"], force_refresh=True, retry_partial=True)
+        finally:
+            collection_claim.reset(token)
     work = asyncio.create_task(collect_owned())
     heartbeat = asyncio.create_task(renew_claim())
     try:
