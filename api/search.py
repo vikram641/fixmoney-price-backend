@@ -122,7 +122,11 @@ async def execute_concurrent_search(
     retry_partial: bool = False,
 ) -> SearchResponse:
     async with _search_lock:
-        lat, lon = await resolve_lat_lon(pin, lat, lon)
+        if collection_claim.get() is not None:
+            if lat is None or lon is None:
+                raise ValueError("Owned collection requires explicit coordinates")
+        else:
+            lat, lon = await resolve_lat_lon(pin, lat, lon)
         identity = snapshot_key(" ".join(query.casefold().split()), pin, lat, lon,
                                 platforms if platforms is not None else list(SCRAPERS))
         return await run_with_scrape_lease(
@@ -253,7 +257,7 @@ async def _execute_search(
         await save_snapshot(response, lat, lon, selected_platforms, retained_times=retained_times, collection_started_at=collection_started_at)
     except Exception:
         logger.exception("MongoDB snapshot write failed")
-        if collection_claim.get() is not None:
+        if collection_claim.get() is not None or settings.production_mode:
             raise
 
     if collection_claim.get() is not None:
