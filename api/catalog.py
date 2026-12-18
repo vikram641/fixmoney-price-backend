@@ -194,8 +194,13 @@ async def request_collection(request: SearchRequest, x_collection_token: str = H
             "observed_at": {"$gte": now - timedelta(seconds=FRESHNESS_SECONDS)}})
         if existing and not fresh and existing["status"] in {"DONE", "PARTIAL_DONE", "FAILED"}:
             if await db.collection_queue.count_documents({"status": {"$in": ["PENDING", "RUNNING"]}}) < 100:
+                cutoff = now
+                if existing["status"] in {"FAILED", "PARTIAL_DONE"}:
+                    policy = await db.system_configs.find_one({"_id": "collection_policy"}) or {}
+                    minutes = max(15, min(1440, int(policy.get("recovery_minutes", 30))))
+                    cutoff -= timedelta(minutes=minutes)
                 await db.collection_queue.update_one({"_id": key, "status": existing["status"],
-                    "next_attempt": {"$lte": now}}, {"$set": {"status": "PENDING",
+                    "next_attempt": {"$lte": cutoff}}, {"$set": {"status": "PENDING",
                     "attempts": 0, "recovery_count": 0, "next_attempt": now}})
         job = await db.collection_queue.find_one({"_id": key})
         return {"job_id": key, "status": {"PENDING": "QUEUED", "RUNNING": "COLLECTING", "DONE": "DONE", "FAILED": "COLLECTION_FAILED"}.get(job["status"], job["status"])}
