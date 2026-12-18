@@ -19,7 +19,7 @@ from api.geo import geocode_pin
 from scraper.blinkit import BlinkitScraper
 from scraper.zepto import ZeptoScraper, ZeptoAuthRequired
 from scraper.instamart import InstamartScraper, InstamartRateLimited
-from scraper.flipkart import FlipkartScraper
+from scraper.flipkart import FlipkartScraper, FlipkartRateLimited, FlipkartAuthRequired
 from scraper.bigbasket import BigBasketScraper
 from db.repository import (
     save_search_record,
@@ -71,13 +71,13 @@ async def run_single_scraper(
                 timeout=settings.scraper_timeout_seconds,
             )
             status = "SUCCESS" if products else "EMPTY_OR_UNAVAILABLE"
-        except InstamartRateLimited:
+        except (InstamartRateLimited, FlipkartRateLimited):
             status = "RATE_LIMITED"
             try:
                 await record_rate_limit(scraper_name)
             except Exception:
                 logger.exception("Rate limit persistence failed")
-        except ZeptoAuthRequired:
+        except (ZeptoAuthRequired, FlipkartAuthRequired):
             status = "AUTH_REQUIRED"
         except asyncio.TimeoutError:
             status = "TIMEOUT"
@@ -133,7 +133,7 @@ async def _limited_scraper(platform, query, pin, lat, lon):
                 return [], PlatformStatus(platform=platform, status="ERROR", product_count=0, elapsed_ms=0)
         except Exception:
             logger.exception("Platform health read failed")
-            if platform == "instamart":
+            if platform in {"instamart", "flipkart"}:
                 return [], PlatformStatus(platform=platform, status="ERROR", product_count=0, elapsed_ms=0)
         products, status = await run_single_scraper(platform, query, pin, lat, lon)
         try:
