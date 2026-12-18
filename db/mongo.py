@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+from contextvars import ContextVar
 import hashlib
 import json
 from pymongo import AsyncMongoClient, DESCENDING, UpdateOne
@@ -6,6 +7,11 @@ from api.config import settings
 from db.cache import invalidate_snapshot
 
 _client = None
+collection_claim = ContextVar('collection_claim', default=None)
+
+
+class CollectionLeaseLost(RuntimeError):
+    pass
 
 
 def database():
@@ -91,6 +97,36 @@ async def save_snapshot(response, lat, lon, platforms, retained_times=None, coll
     db = database()
     if db is None:
         return
+    claim = collection_claim.get()
+    args = (db, response, lat, lon, platforms, retained_times, collection_started_at)
+    if claim is None:
+        key, price_keys = await _persist_snapshot(*args)
+    else:
+        async with db.client.start_session() as session:
+            async def persist(transaction):
+                # Write the queue document in the same transaction so a
+                # concurrent reclaim conflicts with this transaction.
+                result = await db.collection_queue.update_one(
+                    {**claim, "next_attempt": {"$gt": datetime.now(timezone.utc)}},
+                    {"$inc": {"persist_revision": 1}}, session=transaction)
+                if not result.matched_count:
+                    raise CollectionLeaseLost("Collection lease lost before persistence")
+                return await _persist_snapshot(*args, session=transaction)
+            key, price_keys = await session.with_transaction(persist)
+    if response.results:
+        await invalidate_snapshot(key)
+    if price_keys:
+        try:
+            from api.watchlist import evaluate_watches
+            if not settings.production_mode or settings.internal_watchlist_enabled:
+                await evaluate_watches(db, price_keys)
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception("Watch evaluation failed")
+
+
+async def _persist_snapshot(db, response, lat, lon, platforms, retained_times, collection_started_at, session=None):
+    options = {"session": session} if session is not None else {}
     saved_at = datetime.now(timezone.utc)
     observed = collection_started_at or saved_at
     key = snapshot_key(response.query, response.pin, lat, lon, platforms)
@@ -125,12 +161,12 @@ async def save_snapshot(response, lat, lon, platforms, retained_times=None, coll
         await db.platform_listings.bulk_write([
             UpdateOne({"_id": key}, {"$set": value}, upsert=True)
             for key, value in listings.items()
-        ], ordered=False)
+        ], ordered=False, **options)
         cursor = await db.price_history.aggregate([
             {"$match": {"location_listing_id": {"$in": list(observations)}}},
             {"$sort": {"location_listing_id": 1, "observed_at": -1, "_id": -1}},
             {"$group": {"_id": "$location_listing_id", "latest": {"$first": "$$ROOT"}}},
-        ])
+        ], **options)
         previous = {row["_id"]: row["latest"] async for row in cursor}
         changed = [value for key, value in observations.items()
                    if is_new_history_observation(previous.get(key), value)]
@@ -139,11 +175,11 @@ async def save_snapshot(response, lat, lon, platforms, retained_times=None, coll
                 UpdateOne({"_id": history_observation_id(value)},
                           {"$setOnInsert": value}, upsert=True)
                 for value in changed
-            ], ordered=False)
+            ], ordered=False, **options)
         await db.latest_prices.bulk_write([
             UpdateOne({"_id": key}, monotonic_update(value, "observed_at"), upsert=True)
             for key, value in prices.items()
-        ], ordered=False)
+        ], ordered=False, **options)
         try:
             from api.watchlist import evaluate_watches
             if not settings.production_mode or settings.internal_watchlist_enabled:
@@ -160,5 +196,5 @@ async def save_snapshot(response, lat, lon, platforms, retained_times=None, coll
                       "observed_at": min(platform_times.values(), default=observed), "updated_at": saved_at, "collection_started_at": observed,
                       "platform_observed_at": platform_times, "complete": complete,
                       "response": response.model_dump(mode="json")}, "collection_started_at"),
-            upsert=True)
-        await invalidate_snapshot(key)
+            upsert=True, **options)
+    return key, list(prices)
