@@ -46,23 +46,66 @@ async def refresh_once(config=None):
         if any([await rate_limit_active(p) for p in doc['platforms']]):
             await db.search_snapshots.update_one({'_id': doc['_id']}, {'$set': {'refresh_deferred_until': now + timedelta(minutes=5)}})
             continue
+        stamp = datetime.now(timezone.utc)
+        owner = {"_id": doc["_id"], "refresh_claim_token": uuid4().hex}
         claimed = await db.search_snapshots.update_one(
-            {"_id": doc["_id"], "observed_at": {"$lte": cutoff}, "$or": [
-                {"refresh_attempted_at": {"$exists": False}},
-                {"refresh_attempted_at": {"$lte": cutoff}}]},
-            {"$set": {"refresh_attempted_at": datetime.now(timezone.utc)}, "$unset": {"refresh_deferred_until": ""}})
+            {"_id": doc["_id"], "observed_at": {"$lte": cutoff}, "$and": [
+                {"$or": [{"refresh_attempted_at": {"$exists": False}},
+                         {"refresh_attempted_at": {"$lte": cutoff}}]},
+                {"$or": [{"refresh_lease_until": {"$exists": False}},
+                         {"refresh_lease_until": {"$lte": stamp}}]},
+                {"$or": [{"refresh_deferred_until": {"$exists": False}},
+                         {"refresh_deferred_until": {"$lte": stamp}}]}]},
+            {"$set": {"refresh_attempted_at": stamp,
+                      "refresh_claim_token": owner["refresh_claim_token"],
+                      "refresh_lease_until": stamp + timedelta(minutes=30)},
+             "$unset": {"refresh_deferred_until": ""}})
         if not claimed.modified_count:
             continue
         completed += 1
+
+        async def renew_refresh():
+            while True:
+                await asyncio.sleep(60)
+                stamp = datetime.now(timezone.utc)
+                renewed = await db.search_snapshots.update_one(
+                    {**owner, "refresh_lease_until": {"$gt": stamp}},
+                    {"$set": {"refresh_lease_until": stamp + timedelta(minutes=30)}})
+                if not renewed.matched_count:
+                    raise RuntimeError("Scheduled refresh lease lost")
+
+        async def refresh_owned():
+            token = collection_claim.set({**owner, "scheduled_refresh": True})
+            try:
+                return await execute_concurrent_search(
+                    query=doc["query_key"], pin=doc["pin"],
+                    lat=doc["lat"], lon=doc["lon"],
+                    platforms=doc["platforms"], force_refresh=True, retry_partial=True)
+            finally:
+                collection_claim.reset(token)
+
+        work = asyncio.create_task(refresh_owned())
+        heartbeat = asyncio.create_task(renew_refresh())
+        failed = False
         try:
-            result = await execute_concurrent_search(
-                query=doc["query_key"], pin=doc["pin"],
-                lat=doc["lat"], lon=doc["lon"],
-                platforms=doc["platforms"], force_refresh=True, retry_partial=True)
+            done, _ = await asyncio.wait({work, heartbeat}, return_when=asyncio.FIRST_COMPLETED)
+            if heartbeat in done:
+                await heartbeat
+            result = await work
             logger.info("Scheduled refresh: %s groups; platforms=%s", result.total_groups, [s.model_dump() for s in result.platform_statuses])
         except Exception:
+            failed = True
             logger.exception("Scheduled refresh failed")
-            await db.search_snapshots.update_one({'_id': doc['_id']}, {'$set': {'refresh_deferred_until': datetime.now(timezone.utc) + timedelta(minutes=15)}})
+        finally:
+            for task in (work, heartbeat):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(work, heartbeat, return_exceptions=True)
+            update = {"$unset": {"refresh_claim_token": "", "refresh_lease_until": ""}}
+            if failed:
+                update["$set"] = {"refresh_deferred_until": datetime.now(timezone.utc) + timedelta(minutes=15)}
+            await db.search_snapshots.update_one(
+                {**owner, "refresh_lease_until": {"$gt": datetime.now(timezone.utc)}}, update)
         await asyncio.sleep(5)
 
 
