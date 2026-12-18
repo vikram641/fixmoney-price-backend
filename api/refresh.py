@@ -99,17 +99,18 @@ async def collect_once():
                 except (RedisError, OSError, ValueError):
                     logger.warning("Recovery lease release unavailable")
     from pymongo import ReturnDocument
+    claim_token = uuid4().hex
     job = await db.collection_queue.find_one_and_update(
         {"status": {"$in": ["PENDING", "RUNNING"]}, "next_attempt": {"$lte": now},
          "attempts": {"$lt": max_attempts}},
-        {"$set": {"status": "RUNNING", "next_attempt": now + timedelta(minutes=30)},
+        {"$set": {"status": "RUNNING", "claim_token": claim_token, "next_attempt": now + timedelta(minutes=30)},
          "$inc": {"attempts": 1}},
         sort=[("priority", -1), ("next_attempt", 1)], return_document=ReturnDocument.AFTER)
     if not job:
         return
     logger.info("Collection started: %s attempt %s", job["_id"], job["attempts"])
     claim = {"_id": job["_id"], "status": "RUNNING",
-             "attempts": job["attempts"], "next_attempt": job["next_attempt"]}
+             "attempts": job["attempts"], "claim_token": claim_token}
     access = await location_status(db, job['pin'], job['lat'], job['lon'], job['platforms'])
     if not access['service_available']:
         await db.collection_queue.update_one(claim, {'$set': {'status': 'PENDING'}, '$inc': {'attempts': -1}})
@@ -119,19 +120,41 @@ async def collect_once():
             "status": "PENDING", "next_attempt": now + timedelta(minutes=5)},
             "$inc": {"attempts": -1}})
         return
-    try:
+    async def renew_claim():
+        while True:
+            await asyncio.sleep(60)
+            stamp = datetime.now(timezone.utc)
+            result = await db.collection_queue.update_one(
+                {**claim, "next_attempt": {"$gt": stamp}},
+                {"$set": {"next_attempt": stamp + timedelta(minutes=30)}})
+            if not result.matched_count:
+                raise RuntimeError("Collection lease lost")
+
+    async def collect_owned():
         await execute_concurrent_search(query=job["query_key"], pin=job["pin"],
             lat=job["lat"], lon=job["lon"], platforms=job["platforms"], force_refresh=True, retry_partial=True)
+    work = asyncio.create_task(collect_owned())
+    heartbeat = asyncio.create_task(renew_claim())
+    try:
+        done, _ = await asyncio.wait({work, heartbeat}, return_when=asyncio.FIRST_COMPLETED)
+        if heartbeat in done:
+            await heartbeat
+        await work
         saved = await db.search_snapshots.find_one({"_id": job["_id"], "updated_at": {"$gte": now}})
         status = ("DONE" if saved.get("complete") else "PARTIAL_DONE") if saved else ("FAILED" if job["attempts"] >= max_attempts else "PENDING")
     except Exception:
         logger.exception("Collection failed")
         status = "FAILED" if job["attempts"] >= max_attempts else "PENDING"
+    finally:
+        for task in (work, heartbeat):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(work, heartbeat, return_exceptions=True)
     # Terminal recovery cooldown is measured from completion, not the claim time.
     delay = retry_delay(job["attempts"])
     if status in {"FAILED", "PARTIAL_DONE"}:
         delay = 0  # recovery_minutes is applied by the recovery selector
-    finished = await db.collection_queue.update_one(claim,
+    finished = await db.collection_queue.update_one({**claim, "next_attempt": {"$gt": datetime.now(timezone.utc)}},
         {"$set": {"status": status, "next_attempt": datetime.now(timezone.utc) + timedelta(seconds=delay)}})
     if finished.modified_count:
         logger.info("Collection finished: %s %s", job["_id"], status)
