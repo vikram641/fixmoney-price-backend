@@ -186,6 +186,7 @@ async def _execute_search(
             retained = set(retained_times)
             retained_products = [p for g in old.results for p in g.platforms if p.platform in retained]
 
+    collection_started_at = datetime.now(timezone.utc)
     tasks = [
         _limited_scraper(platform, query, pin, lat, lon)
         for platform in selected_platforms if platform not in retained_times
@@ -236,7 +237,7 @@ async def _execute_search(
     )
 
     try:
-        await save_snapshot(response, lat, lon, selected_platforms, retained_times=retained_times)
+        await save_snapshot(response, lat, lon, selected_platforms, retained_times=retained_times, collection_started_at=collection_started_at)
     except Exception:
         logger.exception("MongoDB snapshot write failed")
 
