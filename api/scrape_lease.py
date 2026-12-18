@@ -40,7 +40,11 @@ async def run_with_scrape_lease(identity, operation):
     async def heartbeat():
         while True:
             await asyncio.sleep(HEARTBEAT_SECONDS)
-            if not await conn.eval(RENEW, 1, key, owner, LEASE_SECONDS):
+            try:
+                renewed = await conn.eval(RENEW, 1, key, owner, LEASE_SECONDS)
+            except (RedisError, OSError, ValueError) as exc:
+                raise ScrapeLeaseUnavailable("Scraping lease renewal unavailable") from exc
+            if not renewed:
                 raise ScrapeLeaseUnavailable("Scraping lease lost")
 
     work = asyncio.create_task(operation())
