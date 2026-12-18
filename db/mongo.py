@@ -58,6 +58,19 @@ def snapshot_coverage(statuses):
     return bool(statuses) and all(s.status in {"SUCCESS", "DISABLED"} for s in statuses)
 
 
+def monotonic_update(value, timestamp_field):
+    # Match by identity only; conditional update is atomic inside MongoDB.
+    # Literal protects product strings beginning with a dollar sign.
+    newer = {"$or": [
+        {"$eq": [{"$ifNull": ["$" + timestamp_field, None]}, None]},
+        {"$lt": ["$" + timestamp_field, {"$literal": value[timestamp_field]}]},
+    ]}
+    return [{"$set": {
+        field: {"$cond": [newer, {"$literal": item}, "$" + field]}
+        for field, item in value.items()
+    }}]
+
+
 async def save_snapshot(response, lat, lon, platforms, retained_times=None):
     db = database()
     if db is None:
@@ -107,7 +120,7 @@ async def save_snapshot(response, lat, lon, platforms, retained_times=None):
         if changed:
             await db.price_history.insert_many(changed, ordered=False)
         await db.latest_prices.bulk_write([
-            UpdateOne({"_id": key}, {"$set": value}, upsert=True)
+            UpdateOne({"_id": key}, monotonic_update(value, "observed_at"), upsert=True)
             for key, value in prices.items()
         ], ordered=False)
         try:
