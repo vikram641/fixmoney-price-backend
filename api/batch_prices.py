@@ -51,6 +51,9 @@ async def batch_prices(body: BatchRequest):
         result = {"listing_id": i, "status": price_status(row, now)}
         if row:
             result.update({k: row.get(k) for k in ("price", "mrp", "in_stock", "eta", "observed_at")})
+            observed = row["observed_at"]
+            result["observed_at"] = (observed.replace(tzinfo=timezone.utc)
+                                     if observed.tzinfo is None else observed).isoformat()
             result["platform"] = listing["platform"]
         results.append(result)
     return {"source": "mongodb", "results": results}
