@@ -28,7 +28,7 @@ from db.repository import (
     get_all_tracked_products,
 )
 from api.relevance import filter_relevant_products
-from db.mongo import save_snapshot, database, snapshot_key
+from db.mongo import save_snapshot, database, snapshot_key, collection_claim
 from datetime import datetime, timezone
 from api.platform_health import cooling_down, record_health, rate_limit_active, record_rate_limit
 logger = logging.getLogger(__name__)
@@ -225,7 +225,11 @@ async def _execute_search(
         for product in group.platforms if product.platform not in retained_times
     ]
     if save_tasks:
-        await asyncio.gather(*save_tasks, return_exceptions=True)
+        if collection_claim.get() is None:
+            await asyncio.gather(*save_tasks, return_exceptions=True)
+        else:
+            for task in save_tasks:
+                task.close()
 
     response = SearchResponse(
         query=query,
@@ -240,6 +244,11 @@ async def _execute_search(
         await save_snapshot(response, lat, lon, selected_platforms, retained_times=retained_times, collection_started_at=collection_started_at)
     except Exception:
         logger.exception("MongoDB snapshot write failed")
+        if collection_claim.get() is not None:
+            raise
+
+    if collection_claim.get() is not None:
+        return response
 
     serialized_results = json.dumps([g.model_dump() for g in grouped_results])
     await save_search_record(query=query, pin=pin, results_json=serialized_results)
