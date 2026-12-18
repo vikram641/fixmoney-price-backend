@@ -77,7 +77,7 @@ async def collect_once():
     max_attempts = max(1, min(10, int(policy.get("max_attempts", 3))))
     max_recoveries = max(0, min(3, int(policy.get("max_recoveries", 1))))
     recovery_minutes = max(15, min(1440, int(policy.get("recovery_minutes", 30))))
-    await db.collection_queue.update_many({"status": "RUNNING", "attempts": {"$gte": max_attempts}, "next_attempt": {"$lte": now}}, {"$set": {"status": "FAILED"}})
+    await db.collection_queue.update_many({"status": "RUNNING", "attempts": {"$gte": max_attempts}, "next_attempt": {"$lte": now}}, {"$set": {"status": "FAILED", "next_attempt": now}})
     if max_recoveries:
         conn = client()
         owner = uuid4().hex
@@ -108,12 +108,14 @@ async def collect_once():
     if not job:
         return
     logger.info("Collection started: %s attempt %s", job["_id"], job["attempts"])
+    claim = {"_id": job["_id"], "status": "RUNNING",
+             "attempts": job["attempts"], "next_attempt": job["next_attempt"]}
     access = await location_status(db, job['pin'], job['lat'], job['lon'], job['platforms'])
     if not access['service_available']:
-        await db.collection_queue.update_one({'_id': job['_id']}, {'$set': {'status': 'PENDING'}, '$inc': {'attempts': -1}})
+        await db.collection_queue.update_one(claim, {'$set': {'status': 'PENDING'}, '$inc': {'attempts': -1}})
         return
     if any([await rate_limit_active(p) for p in job["platforms"]]):
-        await db.collection_queue.update_one({"_id": job["_id"]}, {"$set": {
+        await db.collection_queue.update_one(claim, {"$set": {
             "status": "PENDING", "next_attempt": now + timedelta(minutes=5)},
             "$inc": {"attempts": -1}})
         return
@@ -129,10 +131,12 @@ async def collect_once():
     delay = retry_delay(job["attempts"])
     if status in {"FAILED", "PARTIAL_DONE"}:
         delay = 0  # recovery_minutes is applied by the recovery selector
-    await db.collection_queue.update_one({"_id": job["_id"], "status": "RUNNING",
-        "attempts": job["attempts"], "next_attempt": job["next_attempt"]},
+    finished = await db.collection_queue.update_one(claim,
         {"$set": {"status": status, "next_attempt": datetime.now(timezone.utc) + timedelta(seconds=delay)}})
-    logger.info("Collection finished: %s %s", job["_id"], status)
+    if finished.modified_count:
+        logger.info("Collection finished: %s %s", job["_id"], status)
+    else:
+        logger.warning("Collection claim lost: %s", job["_id"])
 
 
 async def run_refresh_cycle():
