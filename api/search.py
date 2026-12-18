@@ -137,21 +137,34 @@ async def execute_concurrent_search(
 
 async def _limited_scraper(platform, query, pin, lat, lon):
     async with _platform_slots:
+        if platform not in SCRAPERS or not _is_platform_enabled(platform):
+            return await run_single_scraper(platform, query, pin, lat, lon)
         try:
-            if await rate_limit_active(platform):
-                return [], PlatformStatus(platform=platform, status="RATE_LIMITED", product_count=0, elapsed_ms=0)
-            if await cooling_down(platform, pin, lat, lon):
-                return [], PlatformStatus(platform=platform, status="ERROR", product_count=0, elapsed_ms=0)
-        except Exception:
-            logger.exception("Platform health read failed")
-            if platform in {"instamart", "flipkart"}:
-                return [], PlatformStatus(platform=platform, status="ERROR", product_count=0, elapsed_ms=0)
-        products, status = await run_single_scraper(platform, query, pin, lat, lon)
-        try:
-            await record_health(status, pin, lat, lon)
-        except Exception:
-            logger.exception("Platform health write failed")
-        return products, status
+            return await run_with_scrape_lease(
+                "platform:" + platform,
+                lambda: _scrape_platform_owned(platform, query, pin, lat, lon))
+        except ScrapeLeaseUnavailable:
+            # Coordination contention is not a vendor failure.
+            logger.info("Platform coordination unavailable: %s", platform)
+            return [], PlatformStatus(platform=platform, status="ERROR", product_count=0, elapsed_ms=0)
+
+
+async def _scrape_platform_owned(platform, query, pin, lat, lon):
+    try:
+        if await rate_limit_active(platform):
+            return [], PlatformStatus(platform=platform, status="RATE_LIMITED", product_count=0, elapsed_ms=0)
+        if await cooling_down(platform, pin, lat, lon):
+            return [], PlatformStatus(platform=platform, status="ERROR", product_count=0, elapsed_ms=0)
+    except Exception:
+        logger.exception("Platform health read failed")
+        if platform in {"instamart", "flipkart"}:
+            return [], PlatformStatus(platform=platform, status="ERROR", product_count=0, elapsed_ms=0)
+    products, status = await run_single_scraper(platform, query, pin, lat, lon)
+    try:
+        await record_health(status, pin, lat, lon)
+    except Exception:
+        logger.exception("Platform health write failed")
+    return products, status
 
 
 async def _execute_search(
