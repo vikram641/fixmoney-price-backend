@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, HTTPException, Query, Request
 from pymongo.errors import PyMongoError
 from db.mongo import database, snapshot_key
-from db.cache import read_snapshot, write_snapshot
+from db.cache import read_snapshot, write_snapshot, snapshot_generation
 from api.catalog_engine import search_listings, FRESHNESS_SECONDS
 from api.config import settings
 from api.cities import location_status
@@ -42,9 +42,11 @@ async def catalog_search(
     doc = await read_snapshot(key)
     source = "redis" if doc is not None else "mongodb"
     if doc is None:
+        generation = await snapshot_generation(key)
         try:
             doc = await db.search_snapshots.find_one({"_id": key})
             if doc is None and legacy_key != key:
+                generation = await snapshot_generation(legacy_key)
                 doc = await db.search_snapshots.find_one({"_id": legacy_key})
                 if doc is not None:
                     key = legacy_key
@@ -56,7 +58,7 @@ async def catalog_search(
                 observed = observed.replace(tzinfo=timezone.utc)
             doc = {"response": doc["response"], "observed_at": observed.isoformat(),
                    "complete": doc.get("complete", True)}
-            await write_snapshot(key, doc)
+            await write_snapshot(key, doc, generation)
     if doc is None:
         try:
             groups, observed = await search_listings(db, query, pin, lat, lon, platforms)
