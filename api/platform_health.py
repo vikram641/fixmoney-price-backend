@@ -21,7 +21,7 @@ async def health_config(db):
 
 @router.get("/platform-health")
 async def platform_health(x_collection_token: str = Header(default="")):
-    if not settings.collection_token or not compare_digest(x_collection_token, settings.collection_token):
+    if not settings.collection_token or not compare_digest(x_collection_token.encode('utf-8'), settings.collection_token.encode('utf-8')):
         raise HTTPException(403, "Forbidden")
     db = database()
     if db is None:
