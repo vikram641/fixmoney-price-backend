@@ -108,8 +108,9 @@ async def save_snapshot(response, lat, lon, platforms, retained_times=None, coll
                 # concurrent reclaim conflicts with this transaction.
                 owner = dict(claim)
                 scheduled = owner.pop("scheduled_refresh", False)
-                collection = db.search_snapshots if scheduled else db.collection_queue
-                expiry = "refresh_lease_until" if scheduled else "next_attempt"
+                direct = owner.pop("direct_search", False)
+                collection = db.direct_search_leases if direct else (db.search_snapshots if scheduled else db.collection_queue)
+                expiry = "lease_until" if direct else ("refresh_lease_until" if scheduled else "next_attempt")
                 result = await collection.update_one(
                     {**owner, expiry: {"$gt": datetime.now(timezone.utc)}},
                     {"$inc": {"persist_revision": 1}}, session=transaction)
