@@ -20,6 +20,7 @@ from api.cities import router as cities_router, seed_cities
 from db.cache import close_cache
 from api.refresh import run_refresh_cycle
 from api.rate_limit import rate_limit
+from api.body_limit import BodyLimitMiddleware
 from api.platform_health import router as health_router
 from api.watchlist import router as watchlist_router
 from api.savings import router as savings_router
@@ -85,7 +86,8 @@ app.include_router(cities_router)
 app.include_router(health_router)
 if settings.legacy_alerts_enabled and not settings.production_mode:
     app.include_router(alerts_router)
-app.include_router(watchlist_router)
+if not settings.production_mode or settings.internal_watchlist_enabled:
+    app.include_router(watchlist_router)
 app.include_router(savings_router)
 app.include_router(batch_prices_router)
 
@@ -188,3 +190,7 @@ if frontend_dist_dir.is_dir() and not settings.production_mode:
         if index_path.is_file():
             return FileResponse(index_path)
         raise HTTPException(status_code=404, detail="Frontend not built yet")
+
+
+if settings.production_mode:
+    app.add_middleware(BodyLimitMiddleware, max_bytes=settings.max_request_body_bytes)
