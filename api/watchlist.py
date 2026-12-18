@@ -11,7 +11,7 @@ from db.mongo import database, snapshot_key
 router = APIRouter(prefix="/v1/watchlist", tags=["watchlist"])
 
 def authorize(x_collection_token: str = Header(default="")):
-    if not settings.collection_token or not compare_digest(x_collection_token, settings.collection_token):
+    if not settings.collection_token or not compare_digest(x_collection_token.encode('utf-8'), settings.collection_token.encode('utf-8')):
         raise HTTPException(403, "Forbidden")
 
 class WatchRequest(BaseModel):
