@@ -54,6 +54,22 @@ def price_changed(previous, current):
         for field in ('price', 'mrp', 'in_stock'))
 
 
+def utc_timestamp(value):
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
+def history_observation_id(value):
+    stamp = utc_timestamp(value["observed_at"]).isoformat(timespec="milliseconds")
+    return hashlib.sha256(json.dumps([value["location_listing_id"], stamp]).encode()).hexdigest()
+
+
+def is_new_history_observation(previous, current):
+    if previous is not None:
+        if utc_timestamp(previous["observed_at"]) >= utc_timestamp(current["observed_at"]):
+            return False
+    return price_changed(previous, current)
+
+
 def snapshot_coverage(statuses):
     return bool(statuses) and all(s.status in {"SUCCESS", "DISABLED"} for s in statuses)
 
@@ -71,11 +87,12 @@ def monotonic_update(value, timestamp_field):
     }}]
 
 
-async def save_snapshot(response, lat, lon, platforms, retained_times=None):
+async def save_snapshot(response, lat, lon, platforms, retained_times=None, collection_started_at=None):
     db = database()
     if db is None:
         return
-    observed = datetime.now(timezone.utc)
+    saved_at = datetime.now(timezone.utc)
+    observed = collection_started_at or saved_at
     key = snapshot_key(response.query, response.pin, lat, lon, platforms)
     retained_times = retained_times or {}
     platform_times = {s.platform: retained_times.get(s.platform, observed) for s in response.platform_statuses if s.status == 'SUCCESS'}
@@ -116,9 +133,13 @@ async def save_snapshot(response, lat, lon, platforms, retained_times=None):
         ])
         previous = {row["_id"]: row["latest"] async for row in cursor}
         changed = [value for key, value in observations.items()
-                   if price_changed(previous.get(key), value)]
+                   if is_new_history_observation(previous.get(key), value)]
         if changed:
-            await db.price_history.insert_many(changed, ordered=False)
+            await db.price_history.bulk_write([
+                UpdateOne({"_id": history_observation_id(value)},
+                          {"$setOnInsert": value}, upsert=True)
+                for value in changed
+            ], ordered=False)
         await db.latest_prices.bulk_write([
             UpdateOne({"_id": key}, monotonic_update(value, "observed_at"), upsert=True)
             for key, value in prices.items()
@@ -134,10 +155,10 @@ async def save_snapshot(response, lat, lon, platforms, retained_times=None):
         complete = snapshot_coverage(response.platform_statuses)
         await db.search_snapshots.update_one(
             {"_id": key},
-            {"$set": {"query_key": response.query.strip().casefold(), "pin": response.pin,
+            monotonic_update({"query_key": response.query.strip().casefold(), "pin": response.pin,
                       "lat": lat, "lon": lon, "platforms": sorted(set(platforms)),
-                      "observed_at": min(platform_times.values(), default=observed), "updated_at": observed,
+                      "observed_at": min(platform_times.values(), default=observed), "updated_at": saved_at, "collection_started_at": observed,
                       "platform_observed_at": platform_times, "complete": complete,
-                      "response": response.model_dump(mode="json")}},
+                      "response": response.model_dump(mode="json")}, "collection_started_at"),
             upsert=True)
         await invalidate_snapshot(key)
