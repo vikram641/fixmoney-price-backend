@@ -77,6 +77,13 @@ async def catalog_search(
         if not x_collection_token:
             await admit_demand(db, query, pin, lat, lon, platforms,
                                identity=request.client.host if request.client else None)
+        job = await db.collection_queue.find_one({"_id": key}, {"status": 1})
+        if job and job["status"] in {"PENDING", "RUNNING"}:
+            return {"query": query, "pin": pin, "total_groups": 0,
+                    "results": [], "platform_statuses": [], "cached": False,
+                    "source": "mongodb", "job_id": key,
+                    "status": "QUEUED" if job["status"] == "PENDING" else "COLLECTING",
+                    "retry_after_seconds": 3, "observed_at": None, "stale": None}
         return {"query": query, "pin": pin, "total_groups": 0,
                 "results": [], "platform_statuses": [], "cached": False,
                 "source": "mongodb", "status": "NOT_COLLECTED",
