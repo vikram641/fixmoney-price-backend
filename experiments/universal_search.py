@@ -84,7 +84,12 @@ async def run(query, direct_url=None, provider="google"):
         browser = await pw.chromium.launch(headless=True)
         context = await browser.new_context(service_workers="block", accept_downloads=False)
         async def guard(route):
-            if not allowed(route.request.url) or route.request.resource_type in {"image", "media", "font"}:
+            parsed = urlsplit(route.request.url)
+            bing_static = (provider == "bing" and not direct_url
+                           and parsed.scheme == "https"
+                           and parsed.hostname in {"r.bing.com", "rs.bing.com", "th.bing.com"}
+                           and route.request.resource_type in {"script", "stylesheet"})
+            if (not allowed(route.request.url) and not bing_static) or route.request.resource_type in {"image", "media", "font"}:
                 await route.abort()
             else:
                 await route.continue_()
@@ -108,10 +113,20 @@ async def run(query, direct_url=None, provider="google"):
                     except Exception as exc:
                         diagnostics["screenshot_error"] = type(exc).__name__
                     return {"status": "SEARCH_BLOCKED", "diagnostics": diagnostics, "results": []}
+                result_selector = "#b_results li.b_algo h2 a[href]"
+                if provider == "bing":
+                    try:
+                        await page.locator(result_selector).first.wait_for(state="attached", timeout=5000)
+                    except Exception:
+                        pass
+                result_links = await page.locator(result_selector).evaluate_all("(els) => els.map(e => e.href)") if provider == "bing" else []
                 links = await page.locator("a[href]").evaluate_all("(els) => els.map(e => e.href)")
+                links = list(dict.fromkeys(result_links + links))
                 urls = discover(links)
                 diagnostics = {"http_status": response.status, "final_url": page.url,
                                "page_title": await page.title(), "link_count": len(links),
+                               "result_link_count": len(result_links),
+                               "body_preview": (await page.locator("body").inner_text(timeout=2000))[:1500],
                                "first_links": links[:20],
                                "domains": sorted({urlsplit(link).hostname for link in links if urlsplit(link).hostname}),
                                "allowed_urls": urls, "allowed_count": len(urls)}
