@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timezone
 from fastapi import APIRouter, HTTPException, Query, Request
 from pymongo.errors import PyMongoError
@@ -18,6 +19,30 @@ from redis.exceptions import RedisError
 
 router = APIRouter(prefix="/v1/products", tags=["catalog"])
 
+# Bound open cache-miss requests per API process; cached searches bypass this gate.
+_wait_slots = asyncio.Semaphore(32)
+
+
+async def wait_for_collection(db, key, request, deadline):
+    """Wait for the shared durable job without starting another scraper."""
+    async with asyncio.timeout_at(deadline):
+        async with _wait_slots:
+            while True:
+                if await request.is_disconnected():
+                    return None, "COLLECTION_CANCELLED"
+                snapshot = await db.search_snapshots.find_one({"_id": key})
+                if snapshot is not None:
+                    observed = snapshot["observed_at"]
+                    if observed.tzinfo is None:
+                        observed = observed.replace(tzinfo=timezone.utc)
+                    return {"response": snapshot["response"], "observed_at": observed.isoformat(),
+                            "complete": snapshot.get("complete", True)}, None
+                job = await db.collection_queue.find_one({"_id": key}, {"status": 1})
+                if not job or job["status"] not in {"PENDING", "RUNNING"}:
+                    return None, "COLLECTION_FAILED"
+                await asyncio.sleep(2)
+
+
 
 @router.get("/search")
 async def catalog_search(
@@ -29,6 +54,7 @@ async def catalog_search(
     platforms: list[str] = Query(default=["blinkit", "zepto", "flipkart"]),
     x_collection_token: str = Header(default=""),
 ):
+    deadline = asyncio.get_running_loop().time() + 30
     db = database()
     if db is None:
         raise HTTPException(503, "Catalog database not configured")
@@ -78,16 +104,28 @@ async def catalog_search(
             await admit_demand(db, query, pin, lat, lon, platforms,
                                identity=request.client.host if request.client else None)
         job = await db.collection_queue.find_one({"_id": key}, {"status": 1})
+        status = "NOT_COLLECTED"
         if job and job["status"] in {"PENDING", "RUNNING"}:
+            config = await db.system_configs.find_one({"_id": "public_demand"}) or {}
+            if (settings.collection_enabled and settings.refresh_enabled
+                    and config.get("enabled") is True and config.get("on_demand") is True
+                    and not x_collection_token):
+                try:
+                    doc, status = await wait_for_collection(db, key, request, deadline)
+                except TimeoutError:
+                    status = "COLLECTION_TIMEOUT"
+                except PyMongoError:
+                    raise HTTPException(503, "Catalog database unavailable")
+                source = "mongodb"
+            else:
+                status = "QUEUED" if job["status"] == "PENDING" else "COLLECTING"
+        elif job and job["status"] in {"FAILED", "PARTIAL_DONE", "DONE"}:
+            status = "COLLECTION_FAILED"
+        if doc is None:
             return {"query": query, "pin": pin, "total_groups": 0,
                     "results": [], "platform_statuses": [], "cached": False,
-                    "source": "mongodb", "job_id": key,
-                    "status": "QUEUED" if job["status"] == "PENDING" else "COLLECTING",
-                    "retry_after_seconds": 3, "observed_at": None, "stale": None}
-        return {"query": query, "pin": pin, "total_groups": 0,
-                "results": [], "platform_statuses": [], "cached": False,
-                "source": "mongodb", "status": "NOT_COLLECTED",
-                "observed_at": None, "stale": None}
+                    "source": "mongodb", "status": status,
+                    "observed_at": None, "stale": None}
     observed = datetime.fromisoformat(doc["observed_at"])
     if observed.tzinfo is None:
         observed = observed.replace(tzinfo=timezone.utc)
