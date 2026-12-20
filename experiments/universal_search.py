@@ -1,5 +1,6 @@
 """Local-only proof of concept. No API exposure, database writes or access bypass."""
 import argparse
+import base64
 import asyncio
 import json
 import time
@@ -25,6 +26,14 @@ def discover(links, limit=5):
             link = parse_qs(p.query).get("q", parse_qs(p.query).get("url", [""]))[0]
         if p.hostname == "html.duckduckgo.com" and p.path.startswith("/l/"):
             link = parse_qs(p.query).get("uddg", [""])[0]
+        if p.hostname == "www.bing.com" and p.path.startswith("/ck/"):
+            encoded = parse_qs(p.query).get("u", [""])[0]
+            if encoded.startswith("a1"):
+                try:
+                    payload = encoded[2:]
+                    link = base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)).decode("utf-8")
+                except (ValueError, UnicodeError):
+                    continue
         if allowed(link) and urlsplit(link).hostname not in {"www.google.com", "www.bing.com", "html.duckduckgo.com"} and link not in result:
             result.append(link)
         if len(result) >= limit:
@@ -81,6 +90,7 @@ async def run(query, direct_url=None, provider="google"):
                 await route.continue_()
         await context.route("**/*", guard)
         try:
+            diagnostics = {}
             if direct_url:
                 if not allowed(direct_url) or urlsplit(direct_url).hostname in {"www.google.com", "www.bing.com", "html.duckduckgo.com"}:
                     return {"status": "URL_NOT_ALLOWED", "results": []}
@@ -100,6 +110,16 @@ async def run(query, direct_url=None, provider="google"):
                     return {"status": "SEARCH_BLOCKED", "diagnostics": diagnostics, "results": []}
                 links = await page.locator("a[href]").evaluate_all("(els) => els.map(e => e.href)")
                 urls = discover(links)
+                diagnostics = {"http_status": response.status, "final_url": page.url,
+                               "page_title": await page.title(), "link_count": len(links),
+                               "first_links": links[:20],
+                               "domains": sorted({urlsplit(link).hostname for link in links if urlsplit(link).hostname}),
+                               "allowed_urls": urls, "allowed_count": len(urls)}
+                try:
+                    await page.screenshot(path="search_debug.png", timeout=3000)
+                    diagnostics["screenshot"] = "search_debug.png"
+                except Exception as exc:
+                    diagnostics["screenshot_error"] = type(exc).__name__
                 await page.close()
             sem = asyncio.Semaphore(2)
             async def scrape(url):
@@ -118,7 +138,7 @@ async def run(query, direct_url=None, provider="google"):
                         await p.close()
             pages = await asyncio.gather(*(scrape(url) for url in urls))
             return {"query": query, "status": "COMPLETE" if urls else "NO_ALLOWED_LINKS",
-                    "pages": pages, "results": [p for row in pages for p in row["products"]],
+                    "diagnostics": diagnostics, "pages": pages, "results": [p for row in pages for p in row["products"]],
                     "elapsed_seconds": round(time.monotonic() - start, 2)}
         finally:
             await browser.close()
