@@ -82,7 +82,14 @@ async def run(query):
             page = await context.new_page()
             response = await page.goto("https://www.google.com/search?" + urlencode({"q": query + " buy online India", "num": 20}), wait_until="domcontentloaded", timeout=10000)
             if not response or response.status >= 400 or "/sorry/" in page.url:
-                return {"status": "SEARCH_BLOCKED", "results": []}
+                diagnostics = {"http_status": response.status if response else None,
+                               "final_url": page.url, "page_title": await page.title()}
+                try:
+                    await page.screenshot(path="google_debug.png", timeout=3000)
+                    diagnostics["screenshot"] = "google_debug.png"
+                except Exception as exc:
+                    diagnostics["screenshot_error"] = type(exc).__name__
+                return {"status": "SEARCH_BLOCKED", "diagnostics": diagnostics, "results": []}
             links = await page.locator("a[href]").evaluate_all("(els) => els.map(e => e.href)")
             urls = discover(links)
             await page.close()
