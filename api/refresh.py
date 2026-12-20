@@ -218,8 +218,14 @@ async def run_refresh_cycle():
             if db is not None:
                 config = await worker_config(db, settings.refresh_interval_seconds, settings.refresh_batch_size)
                 delay = config.poll_seconds
+                demand = await db.system_configs.find_one({'_id': 'public_demand'}) or {}
+                if settings.collection_enabled and demand.get('enabled') is True and demand.get('on_demand') is True:
+                    delay = min(delay, 2)
                 if await can_collect(config):
                     await collect_once()
+                    if settings.collection_enabled and await db.collection_queue.find_one({'status': 'PENDING', 'priority': {'$gte': 100}, 'next_attempt': {'$lte': datetime.now(timezone.utc)}}):
+                        await asyncio.sleep(0)
+                        continue
                     if asyncio.get_running_loop().time() - last_refresh >= min(config.refresh_interval_seconds, 300):
                         await refresh_once(config)
                         last_refresh = asyncio.get_running_loop().time()
