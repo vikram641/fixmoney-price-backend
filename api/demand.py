@@ -92,7 +92,7 @@ async def admit_demand(db, query, pin, lat, lon, platforms, identity=None):
         digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
         votes = await conn.eval(VOTE, 2, "fixmoney:demand:votes:v2:" + key,
                                 "fixmoney:demand:client:v2:" + digest, digest)
-        if votes < 3:
+        if votes < (1 if config.get("on_demand") is True and settings.refresh_enabled else 3):
             return False
         locked = bool(await conn.set(lock_key, owner, nx=True, ex=120))
         if not locked:
@@ -113,7 +113,7 @@ async def admit_demand(db, query, pin, lat, lon, platforms, identity=None):
             "$setOnInsert": {"query_key": query, "pin": pin, "lat": lat,
                 "lon": lon, "platforms": sorted(set(platforms)),
                 "next_attempt": now, "status": "PENDING", "attempts": 0,
-                "created_at": now, "priority": 20, "source": "public_demand"}
+                "created_at": now, "priority": 100 if config.get("on_demand") is True and settings.refresh_enabled else 20, "source": "public_demand"}
         }, upsert=True)
         if result.upserted_id is not None:
             return True
