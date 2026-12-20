@@ -8,7 +8,7 @@ from playwright.async_api import async_playwright
 
 # Explicit opt-in merchant hosts for the experiment; extend after reviewing access terms.
 HOSTS = {"www.healthkart.com", "healthkart.com", "nutrabay.com", "www.nutrabay.com",
-         "hyugalife.com", "www.hyugalife.com", "www.google.com"}
+         "hyugalife.com", "www.hyugalife.com", "www.google.com", "www.bing.com", "html.duckduckgo.com"}
 
 def allowed(url):
     try:
@@ -23,7 +23,9 @@ def discover(links, limit=5):
         p = urlsplit(link)
         if p.hostname == "www.google.com" and p.path == "/url":
             link = parse_qs(p.query).get("q", parse_qs(p.query).get("url", [""]))[0]
-        if allowed(link) and urlsplit(link).hostname != "www.google.com" and link not in result:
+        if p.hostname == "html.duckduckgo.com" and p.path.startswith("/l/"):
+            link = parse_qs(p.query).get("uddg", [""])[0]
+        if allowed(link) and urlsplit(link).hostname not in {"www.google.com", "www.bing.com", "html.duckduckgo.com"} and link not in result:
             result.append(link)
         if len(result) >= limit:
             break
@@ -67,7 +69,7 @@ def extract(scripts, url):
                                  "seller": urlsplit(url).hostname, "product_url": url})
     return products
 
-async def run(query):
+async def run(query, direct_url=None, provider="google"):
     start = time.monotonic()
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(headless=True)
@@ -79,20 +81,26 @@ async def run(query):
                 await route.continue_()
         await context.route("**/*", guard)
         try:
-            page = await context.new_page()
-            response = await page.goto("https://www.google.com/search?" + urlencode({"q": query + " buy online India", "num": 20}), wait_until="domcontentloaded", timeout=10000)
-            if not response or response.status >= 400 or "/sorry/" in page.url:
-                diagnostics = {"http_status": response.status if response else None,
-                               "final_url": page.url, "page_title": await page.title()}
-                try:
-                    await page.screenshot(path="google_debug.png", timeout=3000)
-                    diagnostics["screenshot"] = "google_debug.png"
-                except Exception as exc:
-                    diagnostics["screenshot_error"] = type(exc).__name__
-                return {"status": "SEARCH_BLOCKED", "diagnostics": diagnostics, "results": []}
-            links = await page.locator("a[href]").evaluate_all("(els) => els.map(e => e.href)")
-            urls = discover(links)
-            await page.close()
+            if direct_url:
+                if not allowed(direct_url) or urlsplit(direct_url).hostname in {"www.google.com", "www.bing.com", "html.duckduckgo.com"}:
+                    return {"status": "URL_NOT_ALLOWED", "results": []}
+                urls = [direct_url]
+            else:
+                search_url = {"google": "https://www.google.com/search?", "bing": "https://www.bing.com/search?", "duckduckgo": "https://html.duckduckgo.com/html/?"}[provider] + urlencode({"q": query + " buy online India"})
+                page = await context.new_page()
+                response = await page.goto(search_url, wait_until="domcontentloaded", timeout=10000)
+                if not response or response.status >= 400 or "/sorry/" in page.url or "captcha" in page.url.lower():
+                    diagnostics = {"http_status": response.status if response else None,
+                                   "final_url": page.url, "page_title": await page.title()}
+                    try:
+                        await page.screenshot(path="search_debug.png", timeout=3000)
+                        diagnostics["screenshot"] = "search_debug.png"
+                    except Exception as exc:
+                        diagnostics["screenshot_error"] = type(exc).__name__
+                    return {"status": "SEARCH_BLOCKED", "diagnostics": diagnostics, "results": []}
+                links = await page.locator("a[href]").evaluate_all("(els) => els.map(e => e.href)")
+                urls = discover(links)
+                await page.close()
             sem = asyncio.Semaphore(2)
             async def scrape(url):
                 async with sem:
@@ -115,9 +123,9 @@ async def run(query):
         finally:
             await browser.close()
 
-async def main(query):
+async def main(query, direct_url=None, provider="google"):
     try:
-        return await asyncio.wait_for(run(query), timeout=30)
+        return await asyncio.wait_for(run(query, direct_url, provider), timeout=30)
     except TimeoutError:
         return {"status": "TIMEOUT", "results": []}
     except Exception as exc:
@@ -125,6 +133,8 @@ async def main(query):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("query")
+    parser.add_argument("query", nargs="?", default="")
+    parser.add_argument("--url", help="Permitted merchant product URL")
+    parser.add_argument("--provider", choices=["google", "bing", "duckduckgo"], default="google")
     args = parser.parse_args()
-    print(json.dumps(asyncio.run(main(args.query)), indent=2, ensure_ascii=True))
+    print(json.dumps(asyncio.run(main(args.query, args.url, args.provider)), indent=2, ensure_ascii=True))
