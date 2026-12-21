@@ -35,13 +35,17 @@ def upload(service, parent, path, mime):
     existing = find(service, parent, path.name)
     if existing:
         return existing["id"], True
-    request = service.files().create(body={"name": path.name, "parents": [parent]},
-        media_body=MediaFileUpload(str(path), mimetype=mime, resumable=True,
-                                   chunksize=256*1024), fields="id")
-    result = None
-    while result is None:
-        _, result = request.next_chunk(num_retries=3)
-    return result["id"], False
+    media = MediaFileUpload(str(path), mimetype=mime, resumable=True,
+                            chunksize=256*1024)
+    try:
+        request = service.files().create(body={"name": path.name, "parents": [parent]},
+                                         media_body=media, fields="id")
+        result = None
+        while result is None:
+            _, result = request.next_chunk(num_retries=3)
+        return result["id"], False
+    finally:
+        media.stream().close()
 
 def download(service, file_id, path):
     with path.open("wb") as stream:
