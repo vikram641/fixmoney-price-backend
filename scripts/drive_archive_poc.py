@@ -1,6 +1,8 @@
-"""Single-process synthetic Drive archive test. Retains test artifacts remotely."""
+"""Synthetic Drive archive test with same-host locking and optional fault injection."""
 import hashlib
-import io
+import argparse
+import sqlite3
+from contextlib import closing
 import json
 import tempfile
 from pathlib import Path
@@ -54,12 +56,24 @@ def download(service, file_id, path):
         while not done:
             _, done = transfer.next_chunk(num_retries=3)
 
-def run():
+class InjectedFailure(Exception):
+    pass
+
+
+def run(fault=None, test_id=None):
+    # Keep the lock database outside temporary directories; OS releases locks on exit.
+    lock_path = TOKEN.parent / 'drive_archive_poc_lock.sqlite3'
+    with closing(sqlite3.connect(lock_path, timeout=120)) as lock, lock:
+        lock.execute('BEGIN IMMEDIATE')
+        return run_locked(fault, test_id)
+
+
+def run_locked(fault=None, test_id=None):
     creds = Credentials.from_authorized_user_file(str(TOKEN))
     if set(creds.scopes or []) != set(SCOPES):
         raise ValueError("Unexpected token scopes")
     start = datetime(2026, 12, 21, tzinfo=timezone.utc)
-    rows = [{"event_id": hashlib.sha256(f"event-{i}".encode()).digest(),
+    rows = [{"event_id": hashlib.sha256(f"event-{test_id}-{i}".encode() if test_id else f"event-{i}".encode()).digest(),
              "listing_id": hashlib.sha256(f"listing-{i%100}".encode()).digest(),
              "region_id": 1, "price_paise": 10000+(i%17)*50,
              "mrp_paise": None if i%11==0 else 12000,
@@ -76,6 +90,8 @@ def run():
                     "sha256": digest, "synthetic": True}
         parent = folder(service, folder(service, "root", "FixMoney-Storage"), "test_archives")
         file_id, reused = upload(service, parent, local, "application/octet-stream")
+        if fault == "after-upload":
+            raise InjectedFailure("Stopped after archive upload, before manifest")
         restored = root / "restored.parquet"
         download(service, file_id, restored)
         if not verify(restored, manifest).equals(table):
@@ -83,6 +99,8 @@ def run():
         manifest_path = root / f"synthetic-{digest}.json"
         manifest_path.write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
         manifest_id, manifest_reused = upload(service, parent, manifest_path, "application/json")
+        if fault == "after-manifest":
+            raise InjectedFailure("Stopped after manifest upload, before verification")
         remote_manifest = root / "remote.json"
         download(service, manifest_id, remote_manifest)
         if remote_manifest.read_bytes() != manifest_path.read_bytes():
@@ -91,13 +109,21 @@ def run():
                 "sha256": digest, "archive_reused": reused, "manifest_reused": manifest_reused,
                 "remote_restore_equal": True, "remote_manifest_verified": True,
                 "folder": "FixMoney-Storage/test_archives",
-                "limitations": ["Single-process sequential reuse only; concurrent creation can race.",
-                                "No simulated interruption or durable resumable session recovery.",
+                "limitations": ["Same-host SQLite lock only; different hosts can race.",
+                                "Fault injection covers completed uploads only; no durable resumable session recovery.",
                                 "Synthetic artifacts retained remotely; no MongoDB access or deletion."]}
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--fault", choices=["after-upload", "after-manifest"])
+    parser.add_argument("--test-id")
+    args = parser.parse_args()
+    if args.fault and not args.test_id:
+        parser.error("--fault requires a dedicated --test-id")
     try:
-        result = run()
+        result = run(args.fault, args.test_id)
+    except InjectedFailure as exc:
+        result = {"status": "INTERRUPTED", "reason": str(exc), "test_id": args.test_id}
     except Exception as exc:
         result = {"status": "ERROR", "error_type": type(exc).__name__,
                   "http_status": getattr(getattr(exc, "resp", None), "status", None)}
