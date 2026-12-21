@@ -108,3 +108,8 @@ Added scripts/parquet_archive_poc.py (6732c6d). Generates 10,000 synthetic compa
 
 ### Phase 2.3 runtime validation
 Owner ran local archive POC with PyArrow 27.0.0: COMPLETE, 10000 synthetic rows, descriptive BSON 1796360 bytes, Parquet/Zstandard 389533 bytes, reduction 78.32%. Exact table round trip and truncated archive rejection passed. Local temporary archive only; remote upload, durable mappings and production restore not tested. Next: isolated Google Drive integration using least-privilege OAuth, dedicated test folder, verified remote content and idempotent retry; no source deletion. Capacity and production migration gates remain open.
+
+
+### Phase 2.4 — Google Drive integration runtime validation
+Owner reported two successful drive_auth_poc runs (d4fcb7d) with drive.file scope and token outside repository. Quota limit 5497558138880 bytes, used 78861150546, remaining 5418696988334 at test time. Saved token reused; testing-mode token lifetime and unattended deployment remain unresolved.
+Owner reported two COMPLETE drive_archive_poc runs (2bcf30a): 10000 synthetic rows, 389533 bytes, SHA256 4c318ffeb52ff39609fd7cb38fc14628ea71b47e7e00c87683154d886cbff6a0. Both exact remote restore and remote manifest verification passed. First run created archive and manifest; second reused both. Test artifacts retained under FixMoney-Storage/test_archives. No MongoDB access or source deletion. Sequential reuse only, not concurrent uniqueness or interrupted upload recovery. Next acceptance gate: failure injection and recovery, including interrupted upload, corrupt remote content and manifest failure; no production deletion. Full schema/mapping validation, real-data benchmark, durable production manifest and Atlas quota gates remain open.
