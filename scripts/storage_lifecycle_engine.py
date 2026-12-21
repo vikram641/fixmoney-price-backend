@@ -46,6 +46,44 @@ def run(days, batch, limit, upload):
     return result
 
 
+def run_coordinated(days, batch, limit, upload):
+    """Opt-in localhost coordination; actual archive stages use existing settings."""
+    from pymongo import MongoClient
+    from pymongo.errors import DuplicateKeyError
+    from pymongo.write_concern import WriteConcern
+    owner = uuid.uuid4().hex
+    with MongoClient("mongodb://127.0.0.1:27018/?directConnection=true",
+                     serverSelectionTimeoutMS=3000) as client:
+        db = client["fixmoney_lifecycle_coordination_poc"]
+        locks = db.get_collection("locks", write_concern=WriteConcern(w=1,j=True))
+        audit = db.get_collection("audit", write_concern=WriteConcern(w=1,j=True))
+        try:
+            locks.insert_one({"_id":"cleanup","owner":owner,
+                              "created_at":datetime.now(timezone.utc)})
+        except DuplicateKeyError:
+            return {"status":"BLOCKED","reason":"LOCK_HELD",
+                    "source_deletion_performed":False}
+        # Fail closed on interruption or uncertain audit writes.
+        audit.insert_one({"_id":owner,"status":"PREPARED",
+                          "created_at":datetime.now(timezone.utc)})
+        try:
+            result = run(days,batch,limit,upload)
+        except Exception as exc:
+            result = {"status":"BLOCKED","error_type":type(exc).__name__,
+                      "source_deletion_performed":False}
+        terminal = "COMPLETE" if result["status"]=="COMPLETE" else "FAILED"
+        changed = audit.update_one({"_id":owner,"status":"PREPARED"},
+            {"$set":{"status":terminal,"finished_at":datetime.now(timezone.utc),
+                     "result_json":json.dumps(result,default=str)}})
+        if changed.modified_count != 1:
+            raise RuntimeError("Audit transition failed; lock retained")
+        if locks.delete_one({"_id":"cleanup","owner":owner}).deleted_count != 1:
+            raise RuntimeError("Lock ownership lost")
+        result["coordination"]={"mode":"localhost_mongo_poc","operation_id":owner,
+                                "audit_status":terminal}
+        return result
+
+
 if __name__=="__main__":
     p=argparse.ArgumentParser()
     p.add_argument("--retention-days",type=int,default=30)
@@ -54,12 +92,14 @@ if __name__=="__main__":
     p.add_argument("--upload",action="store_true")
     p.add_argument("--loop",action="store_true")
     p.add_argument("--interval-seconds",type=int,default=86400)
+    p.add_argument("--mongo-coordination",action="store_true")
     a=p.parse_args()
     if not 0<=a.retention_days<=3650 or not 1<=a.batch_size<=10000 or not a.batch_size<=a.limit<=100000 or a.interval_seconds<60:
         p.error("Invalid bounds")
     while True:
         try:
-            result=run(a.retention_days,a.batch_size,a.limit,a.upload)
+            runner=run_coordinated if a.mongo_coordination else run
+            result=runner(a.retention_days,a.batch_size,a.limit,a.upload)
         except Exception as exc:
             result={"status":"BLOCKED","error_type":type(exc).__name__,"source_deletion_performed":False}
         print(json.dumps(result,indent=2,default=str),flush=True)
