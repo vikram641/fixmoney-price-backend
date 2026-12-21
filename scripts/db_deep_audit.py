@@ -27,15 +27,18 @@ def summarize(rows, name):
             fields[key] += len(BSON.encode({key: value})) - 5
         if name == "platform_listings":
             # Exact metadata duplicates only; not evidence of equivalent variants.
-            keys = ("platform", "name", "brand", "quantity")
+            keys = ("platform", "name", "quantity")
             if all(row.get(k) is not None for k in keys):
                 identities[tuple(str(row[k]) for k in keys)] += 1
         if name == "search_snapshots":
-            for key in ("results", "groups", "products"):
-                if isinstance(row.get(key), list):
-                    for item in row[key]:
-                        digest = hashlib.sha256(BSON.encode({"item": item})).digest()
-                        payloads[digest] += 1
+            response = row.get("response")
+            if isinstance(response, dict):
+                for group in response.get("results", []):
+                    if isinstance(group, dict):
+                        for item in group.get("platforms", []):
+                            if isinstance(item, dict):
+                                digest = hashlib.sha256(BSON.encode({"item": item})).digest()
+                                payloads[digest] += 1
         if name == "price_history":
             stamp = row.get("changed_at") or row.get("observed_at") or row.get("created_at")
             if isinstance(stamp, datetime):
