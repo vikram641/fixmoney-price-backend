@@ -77,3 +77,8 @@ api/routes/{search,products,comparison,history}; core/{config,security,logging};
 
 ## 11. Technology and decisions
 Python/FastAPI, HTTPX/Playwright, JSON-LD and merchant adapters, existing MongoDB queue, Redis, Parquet/Zstandard, DuckDB, Google Drive API, Docker, Nginx, Prometheus/Grafana, GitHub Actions, Kotlin Compose Multiplatform client. Proposed branch feature/catalog-storage-engine, based on feature/on-demand-collection. Universal search experiment remains separate. First implementation task is storage audit; this document does not authorize scraping or deleting production data. Record actual measurements and decisions here as work progresses.
+
+## 12. Implementation progress — Phase 1
+- Basic read-only audit implemented in `scripts/db_storage_audit.py`; owner reported FixMoney logical data plus indexes 3.76 MiB.
+- Bounded deep audit added in `scripts/db_deep_audit.py` (commit b09b877). Run `python -m scripts.db_deep_audit` from repository root. Natural-order samples capped at 2,000 documents and 16 MiB retained BSON per target collection; duplicate candidates and history dates are sample diagnostics, not exhaustive coverage or growth rates.
+- Deep audit runtime validation and report pending. Atlas quota confirmation pending; logical size is not quota usage. No schema migration or bulk ingestion authorized by this milestone.
