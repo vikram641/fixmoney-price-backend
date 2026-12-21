@@ -1,4 +1,5 @@
 import asyncio
+import os
 import json
 import logging
 from contextlib import asynccontextmanager
@@ -90,6 +91,9 @@ if not settings.production_mode or settings.internal_watchlist_enabled:
     app.include_router(watchlist_router)
 app.include_router(savings_router)
 app.include_router(batch_prices_router)
+if not settings.production_mode and os.getenv('ENABLE_ARCHIVE_HISTORY_POC') == '1':
+    from api.archive_history import router as archive_history_router
+    app.include_router(archive_history_router)
 
 @app.middleware("http")
 async def protect_legacy_routes(request, call_next):
