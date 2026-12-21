@@ -96,7 +96,7 @@ def sync():
             "cache_hits":hits, "archive_downloads":misses}
 
 
-def lookup(listing=None, pin=None, start=None, end=None):
+def lookup(listing=None, pin=None, start=None, end=None, *, full=False):
     with closing(sqlite3.connect(ROOT / "index.sqlite3")) as db:
         if listing is None:
             example = db.execute("SELECT listing,pin FROM keys ORDER BY listing,pin LIMIT 1").fetchone()
@@ -125,6 +125,8 @@ def lookup(listing=None, pin=None, start=None, end=None):
             if key in rows and rows[key] != raw:
                 raise ValueError("Conflicting observation")
             rows[key] = raw
+    if full:
+        return [BSON(raw).decode() for raw in rows.values()]
     return {"status":"COMPLETE","listing_id":listing,"pin":pin,
             "candidate_archives":len(digests),"matched_rows":len(rows),
             "sample": [BSON(raw).decode() for raw in sorted(rows.values(), key=lambda r:BSON(r).decode()["observed_at"])[:3]]}
