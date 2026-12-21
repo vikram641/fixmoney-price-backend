@@ -82,3 +82,17 @@ Python/FastAPI, HTTPX/Playwright, JSON-LD and merchant adapters, existing MongoD
 - Basic read-only audit implemented in `scripts/db_storage_audit.py`; owner reported FixMoney logical data plus indexes 3.76 MiB.
 - Bounded deep audit added in `scripts/db_deep_audit.py` (commit b09b877). Run `python -m scripts.db_deep_audit` from repository root. Natural-order samples capped at 2,000 documents and 16 MiB retained BSON per target collection; duplicate candidates and history dates are sample diagnostics, not exhaustive coverage or growth rates.
 - Deep audit runtime validation and report pending. Atlas quota confirmation pending; logical size is not quota usage. No schema migration or bulk ingestion authorized by this milestone.
+
+### Phase 1 measured results — 2026-12-21
+Owner runtime report for corrected audit commit 3ad59ee: COMPLETE, no errors; all four target collection counts matched sample counts (not a transactional snapshot).
+
+| Collection | Documents | BSON bytes | Index bytes |
+|---|---:|---:|---:|
+| search_snapshots | 26 | 613453 | 110592 |
+| platform_listings | 1259 | 610554 | 307200 |
+| latest_prices | 1259 | 381765 | 536576 |
+| price_history | 1760 | 569428 | 405504 |
+
+Snapshot response field: 603506 bytes (98.38%); 763 nested offers examined, 2 repeated exact payloads. Listing metadata (platform/name/quantity) yielded 6 excess candidate records among 1259; not proven duplicate SKUs. History date counts: Dec 16: 1036, Dec 17: 444, Dec 20: 280; not a forecast or measured daily change rate. History identifiers listing_id and location_listing_id occupy 300960 bytes. Latest-price index bytes exceed BSON bytes; no index removal approved.
+
+Read-only audit execution validated. Remaining capacity gate: Atlas dashboard quota confirmation. Index usage and longitudinal growth remain unmeasured. Phase 2 may proceed as an isolated non-destructive POC: benchmark compact schema against existing BSON sizes, verify Parquet/Zstandard round trip and interrupted upload handling before any migration. No bulk collection or source deletion. Original roadmap and thresholds unchanged.
