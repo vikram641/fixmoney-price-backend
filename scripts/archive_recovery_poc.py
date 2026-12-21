@@ -1,4 +1,5 @@
 """Local fault-injection model, not a production Drive worker."""
+from contextlib import closing
 import hashlib
 import json
 import sqlite3
@@ -14,7 +15,7 @@ class Interrupted(Exception):
 
 def attempt(root, fault=None):
     # SQLite serializes local competing attempts; remote operations are modeled by files.
-    with sqlite3.connect(root / "manifest.db", timeout=10) as db:
+    with closing(sqlite3.connect(root / "manifest.db", timeout=10)) as db, db:
         db.execute("CREATE TABLE IF NOT EXISTS manifests (key TEXT PRIMARY KEY, digest TEXT NOT NULL)")
         db.execute("BEGIN IMMEDIATE")
         remote = root / KEY
@@ -40,7 +41,7 @@ def eligible(root):
     remote = root / KEY
     if not remote.exists() or hashlib.sha256(remote.read_bytes()).hexdigest() != KEY:
         return False
-    with sqlite3.connect(root / "manifest.db") as db:
+    with closing(sqlite3.connect(root / "manifest.db")) as db, db:
         return db.execute("SELECT digest FROM manifests WHERE key=?", (KEY,)).fetchone() == (KEY,)
 
 class RecoveryTests(unittest.TestCase):
@@ -55,7 +56,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertFalse(eligible(self.root))
         self.assertTrue(attempt(self.root))
         self.assertTrue(attempt(self.root))
-        with sqlite3.connect(self.root / "manifest.db") as db:
+        with closing(sqlite3.connect(self.root / "manifest.db")) as db, db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM manifests").fetchone()[0], 1)
 
     def test_interrupted_upload(self):
@@ -82,7 +83,7 @@ class RecoveryTests(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=4) as pool:
             results = list(pool.map(lambda _: attempt(self.root), range(8)))
         self.assertTrue(all(results))
-        with sqlite3.connect(self.root / "manifest.db") as db:
+        with closing(sqlite3.connect(self.root / "manifest.db")) as db, db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM manifests").fetchone()[0], 1)
         self.assertEqual(len(list(self.root.glob(KEY))), 1)
 
