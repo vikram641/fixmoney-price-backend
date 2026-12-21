@@ -105,3 +105,6 @@ Owner ran compact_schema_poc successfully: latest price 307 -> 152 BSON bytes (5
 
 ### Phase 2.3 — Local archive POC
 Added scripts/parquet_archive_poc.py (6732c6d). Generates 10,000 synthetic compact history events, writes typed Parquet with Zstandard level 3, verifies SHA256, byte count, row count and schema, checks exact table round trip and rejects a truncated archive. Run `python -m pip install pyarrow` then `python -m scripts.parquet_archive_poc`. Runtime validation pending. Temporary local artifacts only; no database access or deletion. Production mapping archives, durable manifests, Drive upload and interrupted remote upload tests remain pending. Compression benchmark uses descriptive synthetic BSON field names, not the compact BSON benchmark from Phase 2.2.
+
+### Phase 2.3 runtime validation
+Owner ran local archive POC with PyArrow 27.0.0: COMPLETE, 10000 synthetic rows, descriptive BSON 1796360 bytes, Parquet/Zstandard 389533 bytes, reduction 78.32%. Exact table round trip and truncated archive rejection passed. Local temporary archive only; remote upload, durable mappings and production restore not tested. Next: isolated Google Drive integration using least-privilege OAuth, dedicated test folder, verified remote content and idempotent retry; no source deletion. Capacity and production migration gates remain open.
