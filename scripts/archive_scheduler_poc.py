@@ -21,10 +21,16 @@ from scripts.drive_archive_poc import folder, upload, download
 from scripts.parquet_archive_poc import sha256
 
 def cycle(days, batch, remote):
+    with closing(sqlite3.connect(TOKEN.parent / "archive-shared-lock.sqlite3", timeout=120)) as lock, lock:
+        lock.execute("BEGIN IMMEDIATE")
+        return _cycle(days, batch, remote)
+
+
+def _cycle(days, batch, remote):
     if not settings.mongodb_uri:
         raise ValueError("MongoDB URI missing")
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
-    with closing(sqlite3.connect(TOKEN.parent / "archive-shared-lock.sqlite3", timeout=120)) as state, state:
+    with closing(sqlite3.connect(TOKEN.parent / "archive-scheduler-poc.sqlite3", timeout=120)) as state, state:
         state.execute("BEGIN IMMEDIATE")
         state.execute("CREATE TABLE IF NOT EXISTS progress (name TEXT PRIMARY KEY, cursor TEXT)")
         saved = state.execute("SELECT cursor FROM progress WHERE name=?", (settings.mongodb_database,)).fetchone()
