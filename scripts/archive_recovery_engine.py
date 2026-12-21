@@ -22,7 +22,7 @@ from scripts.parquet_archive_poc import sha256
 
 def recover(days, limit, batch, remote):
     ROOT.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(ROOT / "recovery-lock.sqlite3", timeout=120)) as lock, lock:
+    with closing(sqlite3.connect(TOKEN.parent / "archive-shared-lock.sqlite3", timeout=120)) as lock, lock:
         lock.execute("BEGIN IMMEDIATE")
         rebuild()
         cutoff = datetime.now(timezone.utc) - timedelta(days=days)
