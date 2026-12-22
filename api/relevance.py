@@ -49,15 +49,22 @@ CATEGORY_PATTERNS = {
     "flour": r"\bflour\b",
     "oil": r"\boil\b",
     "soap": r"\bsoap\b",
+    "potato": r"\bpotato\b",
+    "onion": r"\bonion\b",
+    "processed_vegetable": r"\b(?:chips?|crisps?|powder|paratha|rings|bites|fries|mashed|flakes|snacks?)\b",
+    "condensed_milk": r"\bcondensed milk\b",
+    "flavoured_milk": r"\b(?:flavou?red milk|milk drink|flavou?red beverage)\b",
 }
 
 CATEGORY_CONFLICTS = {
+    "potato": {"processed_vegetable"},
+    "onion": {"processed_vegetable"},
     "shampoo": {
         "conditioner", "body_wash",
         "face_wash", "soap"
     },
     "milk": {
-        "milkshake", "milk_powder",
+        "milkshake", "milk_powder", "condensed_milk", "flavoured_milk",
         "biscuit", "cookie", "coffee",
         "yogurt", "butter", "cheese",
         "paneer", "shampoo", "body_wash"
@@ -105,6 +112,27 @@ def detect_categories(text: str) -> set[str]:
     }
 
 
+
+# Narrow intent rule: named spice blends normally refer to seasoning.
+SPICE_BLEND = re.compile(r"\b(?:rajma|chole|chana|garam|sambhar|sambar|pav bhaji|biryani|chaat|kitchen king)\s+masala\b")
+PREPARED_MEAL = re.compile(r"\b(?:ready to eat|ready to cook|ready meal|instant meal|with (?:jeera )?rice)\b")
+MEAL_REQUEST = re.compile(r"\b(?:ready to eat|ready to cook|ready meal|instant meal|meal|curry|rice)\b")
+
+
+def matches_product_intent(query: str, name: str) -> bool:
+    query_text = normalize_text(query)
+    product_text = normalize_text(name)
+    if SPICE_BLEND.search(query_text) and not MEAL_REQUEST.search(query_text):
+        # Ready-to-cook seasoning mixes are legitimate; only reject those
+        # marked as meals or ready-to-eat, or paired with rice.
+        if PREPARED_MEAL.search(product_text):
+            if re.search(r"\b(?:ready to eat|ready meal|instant meal|with (?:jeera )?rice)\b", product_text):
+                return False
+            if not re.search(r"\b(?:spice|seasoning|powder|mix)\b", product_text):
+                return False
+    return True
+
+
 def is_relevant(
     query: str,
     product: PlatformProduct
@@ -112,6 +140,9 @@ def is_relevant(
 
     query_text = normalize_text(query)
     product_text = normalize_text(product.name)
+
+    if not matches_product_intent(query, product.name):
+        return False
 
     query_brand = extract_brand(query_text)
     product_brand = extract_brand(product_text)

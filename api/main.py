@@ -6,13 +6,25 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
+from secrets import compare_digest
 from api.config import settings, init_dirs
 from api.models import HealthResponse, LocationUpdateRequest, LocationResponse
 from api.search import router as search_router, close_all_scrapers
+from api.catalog import router as catalog_router
 from api.alerts import router as alerts_router, run_alerts_check_cycle
 from api.geo import geocode_pin, reverse_geocode
 from db.repository import init_database
+from db.mongo import init_mongo, close_mongo, database
+from api.cities import router as cities_router, seed_cities
+from db.cache import close_cache
+from api.refresh import run_refresh_cycle
+from api.rate_limit import rate_limit
+from api.body_limit import BodyLimitMiddleware
+from api.platform_health import router as health_router
+from api.watchlist import router as watchlist_router
+from api.savings import router as savings_router
+from api.batch_prices import router as batch_prices_router
 
 logging.basicConfig(
     level=logging.INFO,
@@ -25,32 +37,69 @@ logger = logging.getLogger("api")
 async def lifespan(app: FastAPI):
     init_dirs()
     await init_database()
-    alert_task = asyncio.create_task(run_alerts_check_cycle())
-    yield
-    alert_task.cancel()
     try:
-        await alert_task
-    except asyncio.CancelledError:
-        pass
-    await close_all_scrapers()
+        await init_mongo()
+        if database() is not None:
+            await seed_cities(database())
+        alert_task = asyncio.create_task(run_alerts_check_cycle()) if settings.legacy_alerts_enabled and not settings.production_mode else None
+        refresh_task = (asyncio.create_task(run_refresh_cycle())
+                        if settings.refresh_enabled else None)
+        try:
+            yield
+        finally:
+            if refresh_task is not None:
+                refresh_task.cancel()
+                await asyncio.gather(refresh_task, return_exceptions=True)
+            if alert_task is not None:
+                alert_task.cancel()
+                await asyncio.gather(alert_task, return_exceptions=True)
+            await close_all_scrapers()
+    finally:
+        try:
+            await close_mongo()
+        finally:
+            await close_cache()
 
 
 app = FastAPI(
     title=settings.app_name,
     version=settings.app_version,
     lifespan=lifespan,
+    docs_url=None if settings.production_mode else '/docs',
+    redoc_url=None if settings.production_mode else '/redoc',
+    openapi_url=None if settings.production_mode else '/openapi.json',
 )
+
+app.middleware("http")(rate_limit)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[o.strip() for o in settings.cors_origins.split(",") if o.strip() and o.strip() != "*"] if settings.production_mode else ["*"],
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 app.include_router(search_router)
-app.include_router(alerts_router)
+app.include_router(catalog_router)
+app.include_router(cities_router)
+app.include_router(health_router)
+if settings.legacy_alerts_enabled and not settings.production_mode:
+    app.include_router(alerts_router)
+if not settings.production_mode or settings.internal_watchlist_enabled:
+    app.include_router(watchlist_router)
+app.include_router(savings_router)
+app.include_router(batch_prices_router)
+
+@app.middleware("http")
+async def protect_legacy_routes(request, call_next):
+    path = request.url.path.rstrip("/")
+    if settings.production_mode and path in {"/search", "/location", "/history", "/history/products"}:
+        token = request.headers.get("x-collection-token", "")
+        if not settings.collection_token or not compare_digest(token.encode("utf-8"), settings.collection_token.encode("utf-8")):
+            return JSONResponse({"detail": "Forbidden"}, status_code=403)
+    return await call_next(request)
+
 
 location_file = settings.data_dir / "location.json"
 current_location_lock = asyncio.Lock()
@@ -122,10 +171,10 @@ async def get_location() -> LocationResponse:
 
 
 frontend_dist_dir = Path("frontend/dist")
-if (frontend_dist_dir / "assets").is_dir():
+if not settings.production_mode and (frontend_dist_dir / "assets").is_dir():
     app.mount("/assets", StaticFiles(directory=str(frontend_dist_dir / "assets")), name="assets")
 
-if frontend_dist_dir.is_dir():
+if frontend_dist_dir.is_dir() and not settings.production_mode:
     @app.get("/{full_path:path}")
     async def serve_frontend(full_path: str):
         base_dir = frontend_dist_dir.resolve()
@@ -141,3 +190,7 @@ if frontend_dist_dir.is_dir():
         if index_path.is_file():
             return FileResponse(index_path)
         raise HTTPException(status_code=404, detail="Frontend not built yet")
+
+
+if settings.production_mode:
+    app.add_middleware(BodyLimitMiddleware, max_bytes=settings.max_request_body_bytes)

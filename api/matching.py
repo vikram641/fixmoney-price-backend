@@ -1,8 +1,11 @@
 import re
+import hashlib
+from urllib.parse import urlsplit, parse_qs
 import unicodedata
 from decimal import Decimal
 from rapidfuzz import fuzz
-from api.models import PlatformProduct, GroupedProduct
+from api.models import PlatformProduct, GroupedProduct, UnitPricing
+from math import isfinite
 
 
 # --------------------------------------------------
@@ -17,7 +20,7 @@ NOISE_WORDS = {
 }
 
 KNOWN_BRANDS = [
-    "amul", "amulya", "britannia", "mother dairy",
+    "india gate", "amul", "amulya", "britannia", "mother dairy",
     "nestle", "parle", "nandini", "tata",
     "aashirvaad", "fortune", "saffola", "dabur",
     "lays", "doritos", "haldirams", "haldiram",
@@ -85,12 +88,12 @@ ATTRIBUTE_PATTERNS = {
     },
     "processing": {
         "fresh": r"\bfresh\b",
-        "uht": r"\buht\b|\blong\s+life\b",
+        "uht": r"\buht\b|\blong[\s-]+life\b|\bultra[\s-]+high[\s-]+temperature\b",
         "homogenised": r"\bhomogeni[sz]ed\b",
     },
     "packaging": {
         "pouch": r"\bpouch\b",
-        "tetra_pack": r"\btetra\s*pack\b",
+        "tetra_pack": r"\btetra[\s-]*pa[ck]k?\b|\bcarton\b",
         "bottle": r"\bbottle\b",
         "can": r"\bcan\b",
         "jar": r"\bjar\b",
@@ -195,6 +198,16 @@ def normalize_text(name: str) -> str:
     name = re.sub(r"\b(?:l['\u2019]oreal|loreal)\b", "loreal", name)
     name = re.sub(r"\blet['\u2019]s try\b", "lets try", name)
     name = re.sub(r"\bhairfall\b", "hair fall", name)
+    name = re.sub(r"\brozzana\b", "rozana", name)
+    name = re.sub(r"\bsambhar\b", "sambar", name)
+    name = re.sub(r"\borganically grown\b", "organic", name)
+    if re.search(r"\bparle[\s-]+g\b", name):
+        name = re.sub(r"\bparle[\s-]+g\b", "parle g", name)
+        name = re.sub(r"\bgluco\b", "glucose", name)
+        name = re.sub(r"\b(?:cookies?|biscuits?)\b", "biscuit", name)
+        name = re.sub(r"\boriginal\b", "", name)
+        if re.fullmatch(r'parle g (?:gold|royale)(?: biscuit)?', name.strip()):
+            name = re.sub(r' biscuit$', '', name.strip())
     return name
 
 
@@ -249,6 +262,14 @@ def comparison_name(name: str) -> str:
             "", cleaned
         )
 
+    if re.search(r"\b(?:potato|onion)\b", cleaned):
+        cleaned = re.sub(r"\b(?:aloo|hari pyaz|sirka pyaz|pyaz)\b", "", cleaned)
+
+    if cleaned.startswith('india gate '):
+        cleaned = re.sub(r'\bfluffy medium grains?\b', 'medium grain', cleaned)
+        cleaned = re.sub(r'\bmedium grains\b', 'medium grain', cleaned)
+        cleaned = re.sub(r'\bfluffy non sticky\b', '', cleaned)
+
     # Packaging is checked separately.
     cleaned = re.sub(
         r"\b(tetra pack|pet bottle|pouch|bottle|"
@@ -299,6 +320,18 @@ def normalize_quantity(text: str | None) -> str | None:
 
     lowered = text.lower().strip()
 
+    # Preserve variable weights without treating the upper bound as exact.
+    range_match = re.search(rf"(\d+(?:\.\d+)?)\s*({UNIT_PATTERN})?\s*[-–—]\s*(\d+(?:\.\d+)?)\s*({UNIT_PATTERN})\b", lowered)
+    if range_match:
+        low, low_unit, high, high_unit = range_match.groups()
+        a = convert_unit(low, low_unit or high_unit)
+        b = convert_unit(high, high_unit)
+        if re.sub(r"[\d.]", "", a) != re.sub(r"[\d.]", "", b):
+            return None
+        if Decimal(re.sub(r"[^\d.]", "", a)) > Decimal(re.sub(r"[^\d.]", "", b)):
+            return None
+        return f"{a}-{b}"
+
     # Preserve mixed packs rather than silently taking the first size.
     if "+" in lowered:
         parts = [normalize_quantity(part) for part in lowered.split("+")]
@@ -334,9 +367,13 @@ def normalize_quantity(text: str | None) -> str | None:
 
 
 def product_quantity(product: PlatformProduct) -> str | None:
+    title_quantity = normalize_quantity(product.name)
     if product.quantity:
-        return normalize_quantity(product.quantity)
-    return normalize_quantity(product.name)
+        declared = normalize_quantity(product.quantity)
+        if declared and title_quantity and declared != title_quantity:
+            return None
+        return declared
+    return title_quantity
 
 
 # --------------------------------------------------
@@ -371,6 +408,12 @@ def is_product_match(
     ):
         return False
 
+    # Milk packaging and processing are critical even if only one title specifies them.
+    if re.search(r"\bmilk\b", normalize_text(first_cleaned)) or re.search(r"\bmilk\b", normalize_text(second_cleaned)):
+        for category in ("packaging", "processing"):
+            if first_attributes.get(category, set()) != second_attributes.get(category, set()):
+                return False
+
     first_name = comparison_name(first_cleaned)
     second_name = comparison_name(second_cleaned)
 
@@ -379,6 +422,10 @@ def is_product_match(
 
     if first_name == second_name:
         return True
+
+    # Rice variants and Parle-G formulations require exact canonical names.
+    if first_brand == "india gate" or re.search(r"\bparle g\b", first_name):
+        return False
 
     # Unknown brands require an exact normalized name.
     if not first_brand:
@@ -417,11 +464,49 @@ def products_match(
 # Group construction
 # --------------------------------------------------
 
+def stable_listing_id(product: PlatformProduct) -> str | None:
+    if product.platform == 'instamart' and product.listing_id:
+        return product.listing_id
+    if not product.product_url:
+        return None
+    url = urlsplit(product.product_url)
+    if not url.hostname or not url.path.strip('/'):
+        return None
+    source = url.path.rstrip('/')
+    if product.platform == 'flipkart':
+        pid = parse_qs(url.query).get('pid', [])
+        if pid:
+            source = pid[0]
+    elif product.platform == 'zepto' and '/pvid/' in source:
+        source = source.rsplit('/pvid/', 1)[1]
+    elif product.platform == 'blinkit' and '/prn/' in source:
+        source = source.rsplit('/', 1)[1]
+    return hashlib.sha256(f'v1:{product.platform}:{source}'.encode()).hexdigest()
+
+
+def calculate_unit_pricing(product: PlatformProduct) -> UnitPricing | None:
+    quantity = product_quantity(product)
+    if not quantity or not isfinite(product.price) or product.price < 0:
+        return None
+    match = re.fullmatch(r'(?:(\d+)x)?(\d+(?:\.\d+)?)(g|ml|pcs)(?:-(\d+(?:\.\d+)?)\3)?', quantity)
+    if not match:
+        return None
+    count, low, unit, high = match.groups()
+    low_amount = Decimal(low) * int(count or 1)
+    high_amount = Decimal(high or low) * int(count or 1)
+    if low_amount <= 0 or high_amount < low_amount:
+        return None
+    scale = 1 if unit == 'pcs' else 1000
+    price = Decimal(str(product.price)) * scale
+    return UnitPricing(unit={'g': 'kg', 'ml': 'litre', 'pcs': 'piece'}[unit], minimum=round(float(price / high_amount), 2), maximum=round(float(price / low_amount), 2), estimated=high is not None)
+
+
 def build_grouped_product(
     normalized_name: str,
     products: list[PlatformProduct]
 ) -> GroupedProduct:
 
+    products = [p.model_copy(update={'unit_pricing': calculate_unit_pricing(p), 'listing_id': stable_listing_id(p)}) for p in products]
     available = [
         product for product in products
         if product.in_stock
@@ -441,6 +526,9 @@ def build_grouped_product(
         cheapest_price=cheapest.price,
         cheapest_platform=cheapest.platform,
         platforms=products,
+        available=bool(available),
+        cheapest_available_price=cheapest.price if available else None,
+        cheapest_available_platform=cheapest.platform if available else None,
     )
 
 
@@ -508,7 +596,7 @@ def group_products(
     ]
 
     grouped_results.sort(
-        key=lambda item: item.cheapest_price
+        key=lambda item: (not item.available, item.cheapest_price)
     )
 
     return grouped_results

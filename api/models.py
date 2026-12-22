@@ -1,3 +1,4 @@
+from typing import Literal
 from pydantic import BaseModel, Field
 
 
@@ -7,6 +8,13 @@ class SearchRequest(BaseModel):
     lat: float | None = Field(default=None, ge=-90, le=90)
     lon: float | None = Field(default=None, ge=-180, le=180)
     platforms: list[str] | None = Field(default=None)
+
+
+class UnitPricing(BaseModel):
+    unit: str
+    minimum: float
+    maximum: float
+    estimated: bool = False
 
 
 class PlatformProduct(BaseModel):
@@ -19,6 +27,8 @@ class PlatformProduct(BaseModel):
     product_url: str | None = None
     image_url: str | None = None
     eta: str | None = None
+    unit_pricing: UnitPricing | None = None
+    listing_id: str | None = None
 
 
 class GroupedProduct(BaseModel):
@@ -28,6 +38,16 @@ class GroupedProduct(BaseModel):
     cheapest_price: float
     cheapest_platform: str
     platforms: list[PlatformProduct]
+    available: bool = True
+    cheapest_available_price: float | None = None
+    cheapest_available_platform: str | None = None
+
+
+class PlatformStatus(BaseModel):
+    platform: str
+    status: Literal['SUCCESS', 'EMPTY_OR_UNAVAILABLE', 'TIMEOUT', 'AUTH_REQUIRED', 'RATE_LIMITED', 'ERROR', 'DISABLED', 'UNKNOWN_PLATFORM']
+    product_count: int = 0
+    elapsed_ms: int = 0
 
 
 class SearchResponse(BaseModel):
@@ -36,6 +56,7 @@ class SearchResponse(BaseModel):
     total_groups: int
     cached: bool = False
     results: list[GroupedProduct]
+    platform_statuses: list[PlatformStatus] = Field(default_factory=list)
 
 
 class PriceHistoryItem(BaseModel):

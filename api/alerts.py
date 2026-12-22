@@ -77,12 +77,12 @@ async def run_alerts_check_cycle() -> None:
                     )
                     clean_query = alert.product_query.replace("\r", "").replace("\n", "")
                     for group in search_result.results:
-                        if group.cheapest_price <= alert.target_price:
+                        if group.cheapest_available_price is not None and group.cheapest_available_price <= alert.target_price:
                             logger.info(
                                 "Alert triggered for query '%s': found price ₹%s on %s (target: ₹%s)",
                                 clean_query,
-                                group.cheapest_price,
-                                group.cheapest_platform,
+                                group.cheapest_available_price,
+                                group.cheapest_available_platform,
                                 alert.target_price,
                             )
                     await update_alert_check_time(alert.id)

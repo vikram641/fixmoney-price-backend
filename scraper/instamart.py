@@ -1,6 +1,9 @@
-import json
+import asyncio
+import hashlib
+import httpx
+from db.mongo import database, snapshot_key
 import logging
-from urllib.parse import quote, quote_plus
+from urllib.parse import quote_plus, urlsplit, parse_qs
 from api.models import PlatformProduct
 from scraper.base import BaseScraper
 
@@ -28,12 +31,16 @@ def _money(val) -> float | None:
 
 def parse_search(payload: dict) -> list[PlatformProduct]:
     products: list[PlatformProduct] = []
+    seen = set()
     for card in (payload.get("data") or {}).get("cards") or []:
         inner = ((card.get("card") or {}).get("card") or {})
         items = ((inner.get("gridElements") or {}).get("infoWithStyle") or {}).get("items") or []
         for item in items:
             product_id = item.get("productId")
             for var in item.get("variations") or []:
+                sku = var.get("skuId")
+                if not sku or sku in seen:
+                    continue
                 price_info = var.get("price") or {}
                 name = var.get("displayName") or item.get("displayName")
                 offer_price = _money(price_info.get("offerPrice"))
@@ -42,6 +49,7 @@ def parse_search(payload: dict) -> list[PlatformProduct]:
                     continue
                 images = var.get("imageIds") or []
                 in_stock = bool(item.get("inStock", True)) and bool(item.get("isAvail", True)) and bool((var.get("inventory") or {}).get("inStock", True))
+                seen.add(sku)
                 products.append(
                     PlatformProduct(
                         platform="instamart",
@@ -50,97 +58,112 @@ def parse_search(payload: dict) -> list[PlatformProduct]:
                         mrp=_money(price_info.get("mrp")),
                         quantity=var.get("quantityDescription"),
                         in_stock=in_stock,
-                        product_url=f"https://www.swiggy.com/instamart/item/{product_id}" if product_id else None,
+                        product_url=None,
+                        listing_id=hashlib.sha256(f"v1:instamart:{sku}".encode()).hexdigest(),
                         image_url=IMG_PREFIX + images[0] if images else None,
-                        eta="10-15 mins",
+                        eta=None,
                     )
                 )
     return products
 
 
+class InstamartRateLimited(RuntimeError):
+    pass
+
+
+def check_rate_limit(http_status, body=None):
+    if http_status == 429 or (isinstance(body, dict) and str(body.get("statusCode")) == "429"):
+        raise InstamartRateLimited("Instamart rate limit (429)")
+
+
 class InstamartScraper(BaseScraper):
     def __init__(self):
         super().__init__("instamart")
-        self._located: tuple[float, float] | None = None
 
-    async def search(
-        self, query: str, pin: str, lat: float | None = None, lon: float | None = None
-    ) -> list[PlatformProduct]:
-        if lat is None or lon is None:
-            return []
+    async def search(self, query, pin, lat=None, lon=None):
+        db = database()
+        if db is None or lat is None or lon is None:
+            raise RuntimeError("Instamart requires verified location configuration")
+        config = await db.instamart_stores.find_one({
+            "_id": snapshot_key("instamart", pin, lat, lon, []),
+            "enabled": True, "verified": True,
+        })
+        if not config:
+            raise RuntimeError("Instamart store mapping not verified for this location")
+        params = {
+            "offset": "0", "ageConsent": "false", "layoutId": "4771",
+            "storeId": str(config["storeId"]),
+            "primaryStoreId": str(config["primaryStoreId"]),
+            "secondaryStoreId": str(config.get("secondaryStoreId") or ""),
+        }
         async with self.lock:
-            context = await self.get_context(headless=False)
-            if self._located != (lat, lon):
-                loc = json.dumps({"address": "", "lat": lat, "lng": lon, "id": "", "annotation": "", "name": ""})
-                # await context.clear_cookies()
-                await context.add_cookies([
-                    {"name": "userLocation", "value": quote(loc), "domain": ".swiggy.com", "path": "/"},
-                    {"name": "lat", "value": str(lat), "domain": ".swiggy.com", "path": "/"},
-                    {"name": "lng", "value": str(lon), "domain": ".swiggy.com", "path": "/"},
-                ])
-                self._located = (lat, lon)
-            page = await context.new_page()
-            payloads: list[dict] = []
-
-            async def on_response(response):
-                if "/api/instamart/search" in response.url and response.status == 200:
-                    try:
-                        body = await response.json()
-                        if isinstance(body, dict) and body.get("data"):
-                            payloads.append(body)
-                    except Exception as exc:
-                        logger.debug("Failed to parse Instamart search response: %s", exc)
-
-            page.on("response", on_response)
             try:
-                await page.route(
-                    "**/*",
-                    lambda route: route.abort() if route.request.resource_type in ["media", "font"] else route.continue_(),
+                return await self._direct(query, params)
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout):
+                if not config.get("browser_fallback_enabled", False):
+                    raise
+                return await self._browser(query, params)
+
+    async def _direct(self, query, params):
+        products = {}
+        offsets = set()
+        async with httpx.AsyncClient(timeout=20, follow_redirects=False) as client:
+            for _ in range(3):
+                offset = params["offset"]
+                if offset in offsets:
+                    break
+                offsets.add(offset)
+                response = await client.post(
+                    "https://instamart.in/api/instamart/search/v2",
+                    params=params,
+                    json={"facets": [], "sortAttribute": "", "query": query,
+                          "search_results_offset": offset,
+                          "page_type": "INSTAMART_AUTO_SUGGEST_PAGE",
+                          "is_pre_search_tag": False},
                 )
-                # url = f"https://www.swiggy.com/instamart/search?custom_back=true&query={quote_plus(query)}"
+                check_rate_limit(response.status_code)
+                response.raise_for_status()
+                body = response.json()
+                check_rate_limit(response.status_code, body)
+                if not isinstance(body.get("data"), dict) or not isinstance(body["data"].get("cards"), list):
+                    raise RuntimeError("Unexpected Instamart response")
+                for product in parse_search(body):
+                    products[product.listing_id] = product
+                next_offset = (body["data"].get("pageOffset") or {}).get("nextOffset")
+                if next_offset in (None, ""):
+                    break
+                params = {**params, "offset": str(next_offset)}
+                await asyncio.sleep(1)
+        return list(products.values())
 
-                url = "https://www.swiggy.com/instamart"
-                logger.info("DEBUG: Opening Instamart search")
-
-                await page.goto(
-                    url,
-                    wait_until="domcontentloaded",
-                    timeout=60000
-                )
-
-                logger.info("DEBUG: Waiting for manual login")
-
-                await page.wait_for_timeout(120000)
-
-                logger.info("DEBUG: Instamart page loaded")
-                logger.info("DEBUG: Current URL: %s", page.url)
-
-                body_text = await page.locator("body").inner_text()
-
-                logger.info("PAGE DATA:\n%s", body_text)
-
-                await page.screenshot(
-                    path="instamart_products.png",
-                    full_page=True
-                )
-
-                html = await page.content()
-
-                with open(
-                    "instamart_card.html",
-                    "w",
-                    encoding="utf-8"
-                ) as f:
-                    f.write(html)
-
-                logger.info("DEBUG: Instamart HTML saved")
-            except Exception as exc:
-                self._located = None
-                logger.error("Instamart search failed: %s", exc)
-            finally:
-                page.remove_listener("response", on_response)
-                await page.close()
-            products: list[PlatformProduct] = []
-            for payload in payloads:
-                products.extend(parse_search(payload))
-            return products
+    async def _browser(self, query, params):
+        # Only a normally configured browser session is used; never inject cookies.
+        context = await self.get_context(headless=False)
+        page = await context.new_page()
+        try:
+            def matches(response):
+                url = urlsplit(response.url)
+                if url.hostname != "instamart.in" or url.path != "/api/instamart/search/v2":
+                    return False
+                args = parse_qs(url.query, keep_blank_values=True)
+                return all(args.get(k) == [params[k]] for k in
+                           ("storeId", "primaryStoreId", "secondaryStoreId", "offset"))
+            async with page.expect_response(matches, timeout=30000) as pending:
+                nav = await page.goto(
+                    "https://instamart.in/search?custom_back=true&query=" + quote_plus(query),
+                    wait_until="domcontentloaded", timeout=30000)
+                if nav:
+                    check_rate_limit(nav.status)
+                if nav and nav.status >= 400:
+                    raise RuntimeError(f"Instamart navigation HTTP {nav.status}")
+            response = await pending.value
+            check_rate_limit(response.status)
+            if response.status != 200:
+                raise RuntimeError(f"Instamart browser HTTP {response.status}")
+            if (response.request.post_data_json or {}).get("query") != query:
+                raise RuntimeError("Instamart browser query mismatch")
+            body = await response.json()
+            check_rate_limit(response.status, body)
+            return parse_search(body)
+        finally:
+            await page.close()
