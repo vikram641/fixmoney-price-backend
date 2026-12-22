@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from secrets import compare_digest
 from api.config import settings, init_dirs
 from api.models import HealthResponse, LocationUpdateRequest, LocationResponse
-from api.search import router as search_router, close_all_scrapers
+from api.search import router as search_router, close_all_scrapers, release_idle_browsers
 from api.catalog import router as catalog_router
 from api.alerts import router as alerts_router, run_alerts_check_cycle
 from api.geo import geocode_pin, reverse_geocode
@@ -45,9 +45,13 @@ async def lifespan(app: FastAPI):
         alert_task = asyncio.create_task(run_alerts_check_cycle()) if settings.legacy_alerts_enabled and not settings.production_mode else None
         refresh_task = (asyncio.create_task(run_refresh_cycle())
                         if settings.refresh_enabled else None)
+        idle_task = asyncio.create_task(release_idle_browsers()) if os.getenv('ENABLE_IDLE_BROWSER_RELEASE') == '1' and not settings.production_mode else None
         try:
             yield
         finally:
+            if idle_task is not None:
+                idle_task.cancel()
+                await asyncio.gather(idle_task, return_exceptions=True)
             if refresh_task is not None:
                 refresh_task.cancel()
                 await asyncio.gather(refresh_task, return_exceptions=True)
