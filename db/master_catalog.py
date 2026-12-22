@@ -46,6 +46,22 @@ async def persist_masters(db, listings, options):
         records[listing_id] = record
     if not records:
         return
+    # Alias keys are immutable listing-specific identity versions. A changed
+    # identity produces a different key and cannot inherit the old approval.
+    aliases = {}
+    if os.getenv("ENABLE_MASTER_ALIAS_REUSE") == "1":
+        ids = [r["_id"] for r in records.values()]
+        async for alias in db.master_aliases.find(
+            {"_id": {"$in": ids}, "status": "APPROVED"}, **options):
+            target = alias.get("target_master_id")
+            if isinstance(target, str) and target != alias["_id"]:
+                aliases[alias["_id"]] = alias
+        targets = set()
+        async for target in db.master_products.find(
+            {"_id": {"$in": list({a["target_master_id"] for a in aliases.values()})}},
+            {"_id": 1}, **options):
+            targets.add(target["_id"])
+        aliases = {k:a for k,a in aliases.items() if a["target_master_id"] in targets}
     result = await db.master_products.bulk_write([
         UpdateOne({"_id": record["_id"]},
                   {"$setOnInsert": {k: v for k, v in record.items() if k != "_id"}},
@@ -54,7 +70,13 @@ async def persist_masters(db, listings, options):
     ], ordered=False, **options)
     # Only attach references after successful master writes. Legacy fields stay.
     for listing_id, record in records.items():
-        listings[listing_id]["master_id"] = record["_id"]
-        listings[listing_id]["master_identity_status"] = "PROVISIONAL"
+        alias = aliases.get(record["_id"])
+        if alias and alias.get("listing_id") == listing_id and alias.get("platform") == record["source_platform"]:
+            listings[listing_id]["master_id"] = alias["target_master_id"]
+            listings[listing_id]["master_identity_status"] = "REVIEW_APPROVED"
+        else:
+            listings[listing_id]["master_id"] = record["_id"]
+            listings[listing_id]["master_identity_status"] = "PROVISIONAL"
+    logger.info("MASTER_ALIAS_REUSE candidates=%d", len(aliases))
     logger.info("MASTER_PERSISTENCE eligible=%d inserted=%d reused=%d unresolved=%d",
                 len(records), result.upserted_count, len(records)-result.upserted_count, unresolved)
