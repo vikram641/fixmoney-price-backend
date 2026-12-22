@@ -1,4 +1,5 @@
 
+import asyncio
 import json
 import logging
 import re
@@ -25,6 +26,22 @@ class ZeptoScraper(BaseScraper):
 
         self._located_pin: str | None = None
         self._serviceable = False
+        self._searches_in_context = 0
+        self._location_context = None
+
+    async def _close_search_tabs(self, context):
+        # This dedicated profile is owned by the scraper. Caller holds self.lock.
+        pages = list(context.pages)
+        for page in pages:
+            try:
+                await asyncio.wait_for(page.close(), timeout=5)
+            except Exception as exc:
+                logger.warning("Zepto: Tab cleanup failed: %s", exc)
+        remaining = len(context.pages)
+        logger.info("Zepto: Tab cleanup: before=%s remaining=%s", len(pages), remaining)
+        if remaining:
+            # Recycle before the next search rather than reuse a dirty context.
+            self._searches_in_context = 30
 
     async def _cookie(
         self, context, name: str
@@ -332,10 +349,24 @@ class ZeptoScraper(BaseScraper):
 
         async with self.lock:
 
+            if self._searches_in_context >= 30:
+                logger.info("Zepto: Recycling browser session after searches or failed cleanup")
+                await self.close_context()
+                self._searches_in_context = 0
             context = await self.get_context()
-            page = await context.new_page()
+            if context is not self._location_context:
+                self._located_pin = None
+                self._serviceable = False
+                self._location_context = context
+                self._searches_in_context = 0
+            # Clear startup/restored tabs and any leftovers before creating a page.
+            await self._close_search_tabs(context)
+            if context.pages:
+                raise RuntimeError("Zepto browser tabs could not be cleared")
+            self._searches_in_context += 1
 
             try:
+                page = await context.new_page()
 
                 # Block unnecessary resources
                 await page.route(
@@ -471,4 +502,4 @@ class ZeptoScraper(BaseScraper):
 
             finally:
 
-                await page.close()
+                await self._close_search_tabs(context)
