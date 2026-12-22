@@ -29,18 +29,18 @@ class ZeptoScraper(BaseScraper):
         self._searches_in_context = 0
         self._location_context = None
 
-    async def _close_search_tabs(self, context):
-        # This dedicated profile is owned by the scraper. Caller holds self.lock.
+    async def _close_search_tabs(self, context, keep):
         pages = list(context.pages)
         for page in pages:
+            if page is keep:
+                continue
             try:
                 await asyncio.wait_for(page.close(), timeout=5)
             except Exception as exc:
                 logger.warning("Zepto: Tab cleanup failed: %s", exc)
         remaining = len(context.pages)
         logger.info("Zepto: Tab cleanup: before=%s remaining=%s", len(pages), remaining)
-        if remaining:
-            # Recycle before the next search rather than reuse a dirty context.
+        if remaining != 1 or keep.is_closed():
             self._searches_in_context = 30
 
     async def _cookie(
@@ -359,14 +359,18 @@ class ZeptoScraper(BaseScraper):
                 self._serviceable = False
                 self._location_context = context
                 self._searches_in_context = 0
-            # Clear startup/restored tabs and any leftovers before creating a page.
-            await self._close_search_tabs(context)
-            if context.pages:
-                raise RuntimeError("Zepto browser tabs could not be cleared")
+            # Keep one live tab: closing the last headed Chromium tab can exit it.
+            page = None
             self._searches_in_context += 1
-
             try:
-                page = await context.new_page()
+                page = next((p for p in context.pages if not p.is_closed()), None)
+                if page is None:
+                    page = await context.new_page()
+                await self._close_search_tabs(context, page)
+                if len(context.pages) != 1 or page.is_closed():
+                    raise RuntimeError("Zepto browser tabs could not be stabilized")
+                # Reused pages must not accumulate route handlers.
+                await page.unroute_all(behavior="wait")
 
                 # Block unnecessary resources
                 await page.route(
@@ -502,4 +506,13 @@ class ZeptoScraper(BaseScraper):
 
             finally:
 
-                await self._close_search_tabs(context)
+                if page is not None and not page.is_closed():
+                    try:
+                        await page.goto("about:blank", wait_until="commit", timeout=5000)
+                        await page.unroute_all(behavior="wait")
+                    except Exception as exc:
+                        logger.warning("Zepto: Page reset failed: %s", exc)
+                        self._searches_in_context = 30
+                    await self._close_search_tabs(context, page)
+                else:
+                    self._searches_in_context = 30
