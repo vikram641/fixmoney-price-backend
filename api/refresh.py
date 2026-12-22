@@ -87,12 +87,15 @@ async def refresh_once(config=None):
         work = asyncio.create_task(refresh_owned())
         heartbeat = asyncio.create_task(renew_refresh())
         failed = False
+        partial = False
         try:
             done, _ = await asyncio.wait({work, heartbeat}, return_when=asyncio.FIRST_COMPLETED)
             if heartbeat in done:
                 await heartbeat
             result = await work
-            logger.info("Scheduled refresh: %s groups; platforms=%s", result.total_groups, [s.model_dump() for s in result.platform_statuses])
+            statuses = {s.platform: s.status for s in result.platform_statuses}
+            partial = any(statuses.get(p) not in {"SUCCESS", "DISABLED"} for p in doc["platforms"])
+            logger.info("PRICE_SYNC query=%s pin=%s groups=%s partial=%s platforms=%s", doc["query_key"], doc["pin"], result.total_groups, partial, statuses)
         except Exception:
             failed = True
             logger.exception("Scheduled refresh failed")
@@ -102,7 +105,7 @@ async def refresh_once(config=None):
                     task.cancel()
             await asyncio.gather(work, heartbeat, return_exceptions=True)
             update = {"$unset": {"refresh_claim_token": "", "refresh_lease_until": ""}}
-            if failed:
+            if failed or partial:
                 update["$set"] = {"refresh_deferred_until": datetime.now(timezone.utc) + timedelta(minutes=15)}
             await db.search_snapshots.update_one(
                 {**owner, "refresh_lease_until": {"$gt": datetime.now(timezone.utc)}}, update)
