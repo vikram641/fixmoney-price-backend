@@ -17,6 +17,7 @@ from api.models import (
     TrackedProductItem,
 )
 from api.matching import group_products
+from api.master_shadow import observe as observe_master_shadow
 from api.geo import geocode_pin
 from scraper.blinkit import BlinkitScraper
 from scraper.zepto import ZeptoScraper, ZeptoAuthRequired
@@ -238,6 +239,7 @@ async def _execute_search(
     products=all_products
 )
 
+    observe_master_shadow([p for p in relevant_products if p.platform not in retained_times])
     grouped_results = group_products(relevant_products)
 
     save_tasks = [
