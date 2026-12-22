@@ -3,6 +3,8 @@ import hashlib
 from urllib.parse import urlsplit, parse_qs
 import unicodedata
 from decimal import Decimal
+from collections import Counter
+import os
 from rapidfuzz import fuzz
 from api.models import PlatformProduct, GroupedProduct, UnitPricing
 from math import isfinite
@@ -450,6 +452,8 @@ def products_match(
     second: PlatformProduct
 ) -> bool:
 
+    if os.getenv("ENABLE_STRICT_PRODUCT_MATCHING") == "1":
+        return strict_products_match(first, second)
     return is_product_match(
         first.name,
         extract_brand(first.name),
@@ -458,6 +462,32 @@ def products_match(
         extract_brand(second.name),
         product_quantity(second),
     )
+
+
+def strict_products_match(first, second):
+    # Local import avoids the product_identity -> matching import cycle.
+    from api.product_identity import identity, compatible, NUTRIENT
+    a, _ = identity(first.model_dump())
+    b, _ = identity(second.model_dump())
+    if not a or not b or not compatible(a, b):
+        return False
+    if a["title"] == b["title"]:
+        return True
+    if not a["brand"]:
+        return False
+    def tokens(title):
+        # Protect nutrition claims while removing equivalent package sizes.
+        claims = []
+        def protect(match):
+            claims.append(match.group(0))
+            return " nutrientclaimplaceholder "
+        title = NUTRIENT.sub(protect, title)
+        title = _MULTIPLIER_PATTERN.sub(" ", title)
+        title = _REVERSE_MULTIPLIER.sub(" ", title)
+        title = _SINGLE_PATTERN.sub(" ", title)
+        # Preserve punctuation, decimals and all variant words.
+        return Counter(title.split()), sorted(claims)
+    return tokens(a["title"]) == tokens(b["title"])
 
 
 # --------------------------------------------------
