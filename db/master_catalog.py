@@ -29,7 +29,7 @@ async def persist_masters(db, listings, options):
     if settings.production_mode or os.getenv("ENABLE_MASTER_PERSISTENCE") != "1":
         return
     # Soft budget, not a hard quota. Existing legacy persistence is unchanged.
-    stats = await db.command("dbStats", **options)
+    stats = await db.command("dbStats")
     limit = int(os.getenv("MASTER_STORAGE_LIMIT_MIB", "400"))
     if limit <= 0 or stats.get("storageSize", 0) + stats.get("indexSize", 0) >= limit * 1024 * 1024:
         logger.warning("MASTER_PERSISTENCE storage budget reached")
@@ -40,6 +40,8 @@ async def persist_masters(db, listings, options):
         record, reason = master_record(listing_id, row)
         if record is None:
             unresolved += 1
+            row["master_id"] = None
+            row["master_identity_status"] = "UNRESOLVED"
             continue
         records[listing_id] = record
     if not records:
