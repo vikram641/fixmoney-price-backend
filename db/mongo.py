@@ -5,6 +5,7 @@ import json
 from pymongo import AsyncMongoClient, DESCENDING, UpdateOne
 from api.config import settings
 from db.cache import invalidate_snapshot
+from db.master_catalog import persist_masters
 
 _client = None
 collection_claim = ContextVar('collection_claim', default=None)
@@ -163,6 +164,7 @@ async def _persist_snapshot(db, response, lat, lon, platforms, retained_times, c
                 "mrp": product.mrp, "in_stock": product.in_stock, "eta": product.eta,
             }
     if listings:
+        await persist_masters(db, listings, options)
         await db.platform_listings.bulk_write([
             UpdateOne({"_id": key}, {"$set": value}, upsert=True)
             for key, value in listings.items()
