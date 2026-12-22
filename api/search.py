@@ -50,6 +50,23 @@ SEARCH_CACHE: dict[str, tuple[float, SearchResponse]] = {}
 _cache_lock = asyncio.Lock()
 _search_lock = asyncio.Lock()
 _platform_slots = asyncio.Semaphore(3)
+_last_search_finished = time.monotonic()
+
+
+async def release_idle_browsers():
+    while True:
+        await asyncio.sleep(15)
+        if _search_lock.locked() or time.monotonic() - _last_search_finished < 60:
+            continue
+        async with _search_lock:
+            if time.monotonic() - _last_search_finished >= 60:
+                for name in ('zepto', 'instamart'):
+                    scraper = SCRAPERS[name]
+                    if scraper._context is not None:
+                        async with scraper.lock:
+                            await scraper.close_context()
+                        logger.info('IDLE_BROWSER_RELEASE %s', name)
+
 
 
 async def close_all_scrapers() -> None:
@@ -140,7 +157,11 @@ async def execute_concurrent_search(
                 return await operation()
             return await run_direct_owned(identity, operation)
 
-        return await run_with_scrape_lease(identity, coordinated)
+        global _last_search_finished
+        try:
+            return await run_with_scrape_lease(identity, coordinated)
+        finally:
+            _last_search_finished = time.monotonic()
 
 
 async def _limited_scraper(platform, query, pin, lat, lon):
