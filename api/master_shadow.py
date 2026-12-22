@@ -16,6 +16,9 @@ def summarize(products):
         row = product.model_dump()
         counts["observed"] += 1
         listing = product.listing_id or stable_listing_id(product)
+        if not listing:
+            counts["missing_listing_id"] += 1
+            continue
         key = (product.platform, listing)
         if key in seen:
             counts["repeated_listing"] += 1
