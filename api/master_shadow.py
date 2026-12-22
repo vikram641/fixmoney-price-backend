@@ -3,6 +3,7 @@ import logging
 import os
 from collections import Counter
 from api.product_identity import identity
+from api.master_lookup_shadow import observe_lookup
 from api.matching import stable_listing_id
 
 logger = logging.getLogger(__name__)
@@ -44,6 +45,7 @@ def summarize(products):
 
 
 def observe(products):
+    observe_lookup(products)
     if os.getenv("ENABLE_MASTER_SHADOW", "0") != "1":
         return
     try:
