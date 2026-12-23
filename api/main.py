@@ -26,6 +26,7 @@ from api.platform_health import router as health_router
 from api.watchlist import router as watchlist_router
 from api.savings import router as savings_router
 from api.batch_prices import router as batch_prices_router
+from api.platform_browse import router as platform_browse_router
 
 logging.basicConfig(
     level=logging.INFO,
@@ -95,6 +96,7 @@ if not settings.production_mode or settings.internal_watchlist_enabled:
     app.include_router(watchlist_router)
 app.include_router(savings_router)
 app.include_router(batch_prices_router)
+app.include_router(platform_browse_router)
 if not settings.production_mode and os.getenv('ENABLE_ARCHIVE_HISTORY_POC') == '1':
     from api.archive_history import router as archive_history_router
     app.include_router(archive_history_router)
