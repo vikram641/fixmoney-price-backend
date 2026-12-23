@@ -13,6 +13,27 @@ from db.mongo import database, snapshot_key
 
 router = APIRouter(prefix="/v1/products", tags=["platform browse"])
 Platform = Literal["blinkit", "zepto", "flipkart"]
+Category = Literal["fruits_vegetables", "dairy_eggs", "groceries", "snacks", "beverages", "personal_care", "household", "health"]
+# Existing catalog has no authoritative category field. Conservative title rules;
+# exclusions prevent common cross-category collisions.
+CATEGORY_RULES = {
+    "fruits_vegetables": (r"\b(apple|banana|mango|orange|grapes|guava|papaya|pineapple|watermelon|pomegranate|kiwi|potato|onion|tomato|carrot|cucumber|capsicum|cauliflower|cabbage|spinach|broccoli|brinjal|okra|ginger|garlic|lemon|beans|peas)\b", r"\b(juice|drink|chips|pickle|sauce|powder|soap|shampoo|biscuit|jam|oil|flavou?red|dried|tea|cream)\b"),
+    "dairy_eggs": (r"\b(milk|curd|yogurt|yoghurt|paneer|cheese|butter|ghee|eggs?|lassi|buttermilk)\b", r"\b(soap|shampoo|lotion|body|chocolate|biscuit|peanut|almond butter|coconut milk|protein powder)\b"),
+    "groceries": (r"\b(rice|atta|flour|dal|lentils?|pulses|sugar|salt|spice|masala|oil|poha|sooji|besan|oats|pasta|noodles|chana|rajma|rava|maida)\b", r"\b(hair|body|massage|essential|shampoo|soap|chips|face|skin|engine)\b"),
+    "snacks": (r"\b(chips|crisps|namkeen|biscuit[s]?|cookies|chocolate|popcorn|wafer[s]?|nachos|crackers|bhujia|cake|muffin)\b", r"\b(shampoo|soap|protein powder|body wash)\b"),
+    "beverages": (r"\b(tea|coffee|juice|soft drink|energy drink|soda|cola|drinking water|sparkling water|coconut water|beverage)\b", r"\b(soap|shampoo|face|body|detergent|tea tree)\b"),
+    "personal_care": (r"\b(shampoo|conditioner|toothpaste|toothbrush|body wash|face wash|face cream|sunscreen|deodorant|hair oil|lotion|hand wash|bath soap|sanitary pads|razor|moisturizer)\b", None),
+    "household": (r"\b(detergent|dishwash|dishwashing|floor cleaner|toilet cleaner|laundry|garbage bag[s]?|tissue[s]?|paper towel[s]?|room freshener|scrubber|mop|bleach|surface cleaner)\b", None),
+    "health": (r"\b(protein powder|whey protein|multivitamin[s]?|vitamin [a-z0-9]+|electrolyte[s]?|health supplement|nutrition supplement|bandage[s]?|thermometer|first aid|creatine|omega 3)\b", r"\b(shampoo|soap|face|body wash|lotion)\b"),
+}
+
+def category_filter(category):
+    include, exclude = CATEGORY_RULES[category]
+    rule = {"$regex": include, "$options": "i"}
+    if exclude:
+        rule["$not"] = {"$regex": exclude, "$options": "i"}
+    return {"listing.name": rule}
+
 FIELDS = ("name", "brand", "quantity", "image_url", "product_url", "platform")
 
 def encode_cursor(scope, row):
@@ -94,23 +115,26 @@ async def comparisons(db, listings, location, allowed, now, selected_rows=None):
     return results
 
 @router.get("/by-platform")
-async def browse(platform: Platform, pin: str = Query(pattern=r"^[0-9]{6}$"),
+async def browse(pin: str = Query(pattern=r"^[0-9]{6}$"),
                  lat: float = Query(ge=-90, le=90), lon: float = Query(ge=-180, le=180),
-                 limit: int = Query(20, ge=1, le=50), cursor: str | None = Query(None, max_length=512)):
+                 limit: int = Query(20, ge=1, le=50), cursor: str | None = Query(None, max_length=512),
+                 platform: Platform | None = None, category: Category | None = None):
+    if platform is None and category is None:
+        raise HTTPException(422, "Provide platform or category")
     db = database()
     if db is None:
         raise HTTPException(503, "Catalog unavailable")
-    access = await location_status(db, pin, lat, lon, [platform])
+    access = await location_status(db, pin, lat, lon, [platform] if platform else [])
     if not access["service_available"]:
         return {**access, "results": [], "has_more": False, "next_cursor": None}
-    scope = snapshot_key("browse:" + platform, pin, lat, lon, [])
+    scope = snapshot_key("browse:" + (platform or "all") + (":" + category if category else ""), pin, lat, lon, [])
     query = {"pin": pin, "lat": lat, "lon": lon, "in_stock": True, "price": {"$gt": 0}}
     if cursor:
         price, key = decode_cursor(cursor, scope)
         query["$or"] = [{"price": {"$gt": price}}, {"price": price, "_id": {"$gt": key}}]
     pipeline = [{"$match": query}, {"$sort": {"price": 1, "_id": 1}},
                 {"$lookup": {"from": "platform_listings", "localField": "listing_id", "foreignField": "_id", "as": "listing"}},
-                {"$unwind": "$listing"}, {"$match": {"listing.platform": platform}},
+                {"$unwind": "$listing"}, {"$match": {"listing.platform": platform if platform else {"$in": access["available_platforms"]}, **(category_filter(category) if category else {})}},
                 {"$limit": limit + 1}]
     try:
         rows = [r async for r in await db.latest_prices.aggregate(pipeline, maxTimeMS=5000)]
@@ -118,7 +142,7 @@ async def browse(platform: Platform, pin: str = Query(pattern=r"^[0-9]{6}$"),
         results = await comparisons(db, [r["listing"] for r in page], (pin, lat, lon), access["available_platforms"], datetime.now(timezone.utc), {r["listing_id"]: r for r in page})
     except PyMongoError:
         raise HTTPException(503, "Catalog query unavailable")
-    return {**access, "platform": platform, "sort": "price_asc", "results": results,
+    return {**access, "platform": platform, **({"category": category} if category else {}), "sort": "price_asc", "results": results,
             "has_more": len(rows) > limit, "next_cursor": encode_cursor(scope, page[-1]) if len(rows) > limit else None}
 
 @router.get("/detail/{listing_id}")
