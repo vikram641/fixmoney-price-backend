@@ -30,6 +30,8 @@ def policy(method, path):
     if path.startswith("/v1/savings/"):
         return "savings", 30, True
     if method == "GET":
+        if path == "/v1/products/by-platform" or re.fullmatch(r"/v1/products/detail/[^/]+", path):
+            return "platform_browse", 60, False
         if path == "/v1/products/search":
             return "search", 60, False
         if path == "/v1/products/autocomplete":
