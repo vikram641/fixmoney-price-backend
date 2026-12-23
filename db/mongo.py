@@ -33,6 +33,9 @@ async def init_mongo():
     await db.platform_listings.create_index([("platform", 1)])
     await db.latest_prices.create_index([("listing_id", 1), ("pin", 1)])
     await db.latest_prices.create_index([("pin", 1), ("lat", 1), ("lon", 1)])
+    await db.latest_prices.create_index([("pin", 1), ("lat", 1), ("lon", 1), ("in_stock", 1), ("price", 1), ("_id", 1)])
+    await db.platform_listings.create_index([("master_id", 1), ("platform", 1)])
+    await db.platform_listings.create_index([("name", 1), ("platform", 1)])
     await db.collection_queue.create_index([("next_attempt", 1)])
     await db.search_popularity.create_index([("pin", 1), ("lat", 1), ("lon", 1), ("day", 1)])
     await db.search_popularity.create_index("expires_at", expireAfterSeconds=0)
@@ -162,6 +165,7 @@ async def _persist_snapshot(db, response, lat, lon, platforms, retained_times, c
                 "lat": lat, "lon": lon, "observed_at": observed,
                 "last_checked_at": observed, "price": product.price,
                 "mrp": product.mrp, "in_stock": product.in_stock, "eta": product.eta,
+                "unit_pricing": product.unit_pricing.model_dump() if product.unit_pricing else None,
             }
     if listings:
         await persist_masters(db, listings, options)
