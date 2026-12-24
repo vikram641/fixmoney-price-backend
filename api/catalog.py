@@ -126,7 +126,7 @@ async def catalog_search(
                     "results": [], "platform_statuses": [], "cached": False,
                     "source": "mongodb", "status": status,
                     "observed_at": None, "stale": None,
-                    "message": "Prices are currently unavailable. Please try again later."}
+                    "message": "Prices for this product are currently unavailable. Please try again later."}
     observed = datetime.fromisoformat(doc["observed_at"])
     if observed.tzinfo is None:
         observed = observed.replace(tzinfo=timezone.utc)
