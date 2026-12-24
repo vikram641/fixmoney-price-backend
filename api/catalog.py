@@ -54,7 +54,6 @@ async def catalog_search(
     platforms: list[str] = Query(default=["blinkit", "zepto", "flipkart"]),
     x_collection_token: str = Header(default=""),
 ):
-    deadline = asyncio.get_running_loop().time() + 30
     db = database()
     if db is None:
         raise HTTPException(503, "Catalog database not configured")
@@ -106,19 +105,8 @@ async def catalog_search(
         job = await db.collection_queue.find_one({"_id": key}, {"status": 1})
         status = "NOT_COLLECTED"
         if job and job["status"] in {"PENDING", "RUNNING"}:
-            config = await db.system_configs.find_one({"_id": "public_demand"}) or {}
-            if (settings.collection_enabled and settings.refresh_enabled
-                    and config.get("enabled") is True and config.get("on_demand") is True
-                    and not x_collection_token):
-                try:
-                    doc, status = await wait_for_collection(db, key, request, deadline)
-                except TimeoutError:
-                    status = "COLLECTION_TIMEOUT"
-                except PyMongoError:
-                    raise HTTPException(503, "Catalog database unavailable")
-                source = "mongodb"
-            else:
-                status = "QUEUED" if job["status"] == "PENDING" else "COLLECTING"
+            # Return immediately; the durable collection worker continues independently.
+            status = "QUEUED" if job["status"] == "PENDING" else "COLLECTING"
         elif job and job["status"] in {"FAILED", "PARTIAL_DONE", "DONE"}:
             status = "COLLECTION_FAILED"
         if doc is None:
