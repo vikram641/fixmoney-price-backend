@@ -112,11 +112,17 @@ async def import_svg(args):
     async with async_playwright() as pw:
         browser = await pw.chromium.launch()
         try:
-            context = await browser.new_context(java_script_enabled=False, device_scale_factor=3)
+            context = await browser.new_context(java_script_enabled=False, device_scale_factor=1)
             await context.route("**/*",lambda route: route.abort())
             page = await context.new_page()
             await page.set_content(ET.tostring(root,encoding="unicode").replace("ns0:","").replace("xmlns:ns0=","xmlns="))
-            png = await page.locator("svg").screenshot(omit_background=True)
+            svg = page.locator("svg")
+            box = await svg.bounding_box()
+            if not box or box["width"] <= 0 or box["height"] <= 0:
+                raise ValueError("Invalid SVG dimensions")
+            scale = min(512 / box["width"], 512 / box["height"])
+            await page.add_style_tag(content=f"svg {{ width: {box['width']*scale}px !important; height: {box['height']*scale}px !important; display:block; }} body {{ margin:0; }}")
+            png = await svg.screenshot(omit_background=True)
         finally:
             await browser.close()
     if len(png)>500000:
@@ -144,6 +150,14 @@ async def run(args):
             await init_mongo()
             if database() is None:
                 raise RuntimeError("MongoDB unavailable")
+        if args.apply and args.clear_wrong:
+            for key, marker in (("flipkart_marketplace","YoutubeLogo-975df3.svg"),("myntra","studio-logo-new.svg"),("nykaa","Kay-Beauty.jpg")):
+                if args.platform and args.platform != key:
+                    continue
+                if args.category and not any(p[0]==key and args.category in p[3] for p in PLATFORMS):
+                    continue
+                result = await database().platforms.update_one({"_id":key,"image_url":{"$regex":__import__("re").escape(marker)}},{"$set":{"image_url":None}})
+                print(f"{key}: wrong logo cleared={result.modified_count}")
         missing = 0
         async with async_playwright() as pw, httpx.AsyncClient(timeout=15, follow_redirects=False) as client:
             browser = await pw.chromium.launch(headless=not args.headed)
@@ -191,5 +205,6 @@ if __name__ == "__main__":
     parser.add_argument("--platform",choices=[p[0] for p in PLATFORMS])
     parser.add_argument("--headed",action="store_true")
     parser.add_argument("--import-svg")
+    parser.add_argument("--clear-wrong",action="store_true")
     parser.add_argument("--replace-logo", action="store_true", help="Replace existing URL only when a new candidate passes checks")
     asyncio.run(run(parser.parse_args()))
