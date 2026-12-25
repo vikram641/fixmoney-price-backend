@@ -27,6 +27,7 @@ from api.watchlist import router as watchlist_router
 from api.savings import router as savings_router
 from api.batch_prices import router as batch_prices_router
 from api.platform_browse import router as platform_browse_router
+from api.platforms import router as platforms_router, seed_platforms, refresh_platform_logos
 
 logging.basicConfig(
     level=logging.INFO,
@@ -43,6 +44,8 @@ async def lifespan(app: FastAPI):
         await init_mongo()
         if database() is not None:
             await seed_cities(database())
+            await seed_platforms(database())
+        logo_task = asyncio.create_task(refresh_platform_logos(database())) if database() is not None else None
         alert_task = asyncio.create_task(run_alerts_check_cycle()) if settings.legacy_alerts_enabled and not settings.production_mode else None
         refresh_task = (asyncio.create_task(run_refresh_cycle())
                         if settings.refresh_enabled else None)
@@ -50,6 +53,9 @@ async def lifespan(app: FastAPI):
         try:
             yield
         finally:
+            if logo_task is not None:
+                logo_task.cancel()
+                await asyncio.gather(logo_task, return_exceptions=True)
             if idle_task is not None:
                 idle_task.cancel()
                 await asyncio.gather(idle_task, return_exceptions=True)
@@ -97,6 +103,7 @@ if not settings.production_mode or settings.internal_watchlist_enabled:
 app.include_router(savings_router)
 app.include_router(batch_prices_router)
 app.include_router(platform_browse_router)
+app.include_router(platforms_router)
 if not settings.production_mode and os.getenv('ENABLE_ARCHIVE_HISTORY_POC') == '1':
     from api.archive_history import router as archive_history_router
     app.include_router(archive_history_router)
