@@ -100,9 +100,9 @@ async def run(args):
                         continue
                 if key in overrides:
                     try:
-                        async with client.stream('GET', overrides[key]) as image:
+                        async with client.stream('GET', overrides[key], follow_redirects=True) as image:
                             if image.status_code == 200 and image.headers.get('content-type','').startswith('image/'):
-                                url = overrides[key]
+                                url = str(image.url)
                     except httpx.HTTPError as exc:
                         print(f'{key}: supplied logo failed: {type(exc).__name__}')
                     if not url:
