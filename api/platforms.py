@@ -1,5 +1,6 @@
 """Read-only platform directory."""
 from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import Response
 from pymongo.errors import PyMongoError
 from db.mongo import database
 
@@ -22,3 +23,14 @@ async def platforms(category: str | None = Query(None, min_length=1, max_length=
               "categories": r.get("categories", [])}
              for r in rows]
     return {"status": "AVAILABLE", "service_available": True, "available_platforms": [item["platform"] for item in items], "platforms": items, "total_platforms": len(items)}
+
+
+@router.get("/{platform}/logo")
+async def platform_logo(platform: str):
+    db = database()
+    if db is None:
+        raise HTTPException(503, "Catalog unavailable")
+    row = await db.platforms.find_one({"_id":platform,"enabled":True},{"logo_png":1})
+    if not row or not row.get("logo_png"):
+        raise HTTPException(404,"Logo unavailable")
+    return Response(content=bytes(row["logo_png"]),media_type="image/png",headers={"Cache-Control":"public, max-age=86400","X-Content-Type-Options":"nosniff"})
