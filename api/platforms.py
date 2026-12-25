@@ -35,29 +35,33 @@ class LogoParser(HTMLParser):
             if a.get("href"):
                 self.candidates.append(a["href"])
 
+LOGO_FILES = {
+    "blinkit": "Blinkit-yellow-rounded.svg",
+    "zepto": "Zepto Logo.svg",
+    "flipkart": "Flipkart Minutes logo.png",
+}
+
 async def discover_logo(key):
-    # Only fetch fixed official homepages, never arbitrary database/user URLs.
-    # Flipkart's generic favicon is not a verified Minutes logo.
-    if key == "flipkart":
-        return None
-    website = DEFAULTS[key][1]
-    async with httpx.AsyncClient(timeout=8, follow_redirects=False) as client:
-        async with client.stream("GET", website) as response:
-            if response.status_code != 200:
-                return None
-            data = bytearray()
-            async for chunk in response.aiter_bytes():
-                data.extend(chunk)
-                if len(data) >= 512000:
-                    break
-        parser = LogoParser()
-        parser.feed(data.decode("utf-8", errors="replace"))
-        for candidate in parser.candidates:
-            url = urljoin(website, candidate)
-            parsed = urlparse(url)
-            if parsed.scheme == "https" and parsed.hostname == urlparse(website).hostname and not parsed.username and not parsed.password and parsed.port in (None, 443):
-                async with client.stream("GET", url) as response:
-                    if response.status_code == 200 and response.headers.get("content-type", "").lower().startswith("image/"):
+    # Resolve known brand assets via Commons image metadata; request raster
+    # thumbnails for mobile image loaders that do not support SVG.
+    async with httpx.AsyncClient(timeout=15, follow_redirects=False,
+            headers={"User-Agent": "FixMoney/1.0 (platform logo metadata lookup)"}) as client:
+        response = await client.get("https://commons.wikimedia.org/w/api.php", params={
+            "action": "query", "titles": "File:" + LOGO_FILES[key],
+            "prop": "imageinfo", "iiprop": "url", "iiurlwidth": 500,
+            "format": "json", "formatversion": 2})
+        response.raise_for_status()
+        pages = response.json().get("query", {}).get("pages", [])
+        for page in pages:
+            for info in page.get("imageinfo", []):
+                url = info.get("thumburl") or info.get("url")
+                if not isinstance(url, str):
+                    continue
+                parsed = urlparse(url)
+                if parsed.scheme != "https" or parsed.netloc != "upload.wikimedia.org":
+                    continue
+                async with client.stream("GET", url) as image:
+                    if image.status_code == 200 and image.headers.get("content-type", "").startswith("image/"):
                         return url
     return None
 
@@ -69,13 +73,14 @@ async def refresh_platform_logos(db):
                 claimed = await db.platforms.find_one_and_update({
                     "_id": key, "enabled": True, "image_url": {"$in": [None, ""]},
                     "$or": [{"logo_attempted_at": {"$exists": False}},
+                            {"logo_discovery_version": {"$ne": 2}},
                             {"logo_attempted_at": {"$lt": now - timedelta(hours=24)}}],
-                }, {"$set": {"logo_attempted_at": now}})
+                }, {"$set": {"logo_attempted_at": now, "logo_discovery_version": 2}})
                 if claimed:
                     url = await discover_logo(key)
                     if url:
                         await db.platforms.update_one({"_id": key, "image_url": {"$in": [None, ""]}},
-                            {"$set": {"image_url": url, "logo_source": "official_site_icon", "logo_updated_at": now}})
+                            {"$set": {"image_url": url, "logo_source": "wikimedia_commons", "logo_source_page": "https://commons.wikimedia.org/wiki/File:" + LOGO_FILES[key].replace(" ", "_"), "logo_updated_at": now}})
             except (httpx.HTTPError, PyMongoError, ValueError):
                 logger.warning("Platform logo discovery failed for %s", key)
         await asyncio.sleep(3600)
