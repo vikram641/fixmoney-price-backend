@@ -83,6 +83,9 @@ async def run(args):
             await init_mongo()
             if database() is None:
                 raise RuntimeError("MongoDB unavailable")
+        overrides = json.load(open(args.logo_file, encoding='utf-8')) if args.logo_file else {}
+        if not isinstance(overrides, dict) or any(k not in {p[0] for p in PLATFORMS} or not isinstance(v, str) or not v.startswith('https://') for k,v in overrides.items()):
+            raise ValueError('Logo file must map known platform IDs to HTTPS URLs')
         missing = 0
         async with httpx.AsyncClient(timeout=20, follow_redirects=False,
                 headers={"User-Agent":"FixMoney/1.0 (platform directory metadata)"}) as client:
@@ -90,12 +93,32 @@ async def run(args):
                 if args.category and args.category not in categories:
                     continue
                 url = None
+                if args.apply and key not in overrides:
+                    existing = await database().platforms.find_one({'_id': key})
+                    if existing and existing.get('image_url'):
+                        print(f'{key}: existing logo retained')
+                        continue
+                if key in overrides:
+                    try:
+                        async with client.stream('GET', overrides[key]) as image:
+                            if image.status_code == 200 and image.headers.get('content-type','').startswith('image/'):
+                                url = overrides[key]
+                    except httpx.HTTPError as exc:
+                        print(f'{key}: supplied logo failed: {type(exc).__name__}')
+                    if not url:
+                        missing += 1
+                        print(f'{key}: supplied logo not verified; unchanged')
+                        continue
                 try:
-                    url = await discover_logo(client,filename)
+                    if not url:
+                        url = await discover_logo(client,filename)
                 except (httpx.HTTPError,ValueError) as exc:
                     print(f"{key}: logo lookup failed: {exc}")
                 source = "wikimedia_commons"
                 source_page = "https://commons.wikimedia.org/wiki/File:"+filename.replace(" ","_")
+                if key in overrides:
+                    source = "manual_verified_url"
+                    source_page = overrides[key]
                 if not url:
                     try:
                         url = await official_logo(client,website,key)
@@ -112,7 +135,7 @@ async def run(args):
                                         "display_order":order,"image_url":None},
                         "$addToSet":{"categories":{"$each":categories}}},upsert=True)
                     if url:
-                        await db.platforms.update_one({"_id":key,"image_url":{"$in":[None,""]}},
+                        await db.platforms.update_one({"_id":key} if key in overrides else {"_id":key,"image_url":{"$in":[None,""]}},
                             {"$set":{"image_url":url,"logo_source":source,
                                      "logo_source_page":source_page,
                                      "logo_updated_at":datetime.now(timezone.utc)}})
@@ -127,4 +150,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apply",action="store_true")
     parser.add_argument("--category")
+    parser.add_argument("--logo-file", help="JSON mapping of platform IDs to manually reviewed HTTPS image URLs")
     asyncio.run(run(parser.parse_args()))
