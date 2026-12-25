@@ -1,14 +1,13 @@
-"""Manual platform directory collection. Run with --apply to persist."""
+"""Standalone Playwright platform metadata collector."""
 import argparse
 import asyncio
-from datetime import datetime, timezone
-import httpx
 import json
-from html.parser import HTMLParser
-from urllib.parse import urljoin, urlparse
+from datetime import datetime, timezone
+from urllib.parse import urlparse
+from playwright.async_api import async_playwright, Error as BrowserError
+import httpx
 from db.mongo import init_mongo, close_mongo, database
 
-# Curated platform identities; logo metadata is fetched, not guessed.
 PLATFORMS = [
  ("blinkit","Blinkit","https://blinkit.com/",["10_min_delivery"],"Blinkit-yellow-rounded.svg"),
  ("zepto","Zepto","https://www.zepto.com/",["10_min_delivery"],"Zepto Logo.svg"),
@@ -23,59 +22,46 @@ PLATFORMS = [
  ("reliance_digital","Reliance Digital","https://www.reliancedigital.in/",["electronics","home_appliances"],"Reliance Digital logo.svg"),
 ]
 
-async def discover_logo(client, filename):
-    response = await client.get("https://commons.wikimedia.org/w/api.php", params={
-        "action":"query","titles":"File:"+filename,"prop":"imageinfo",
-        "iiprop":"url","iiurlwidth":400,"format":"json","formatversion":2})
-    response.raise_for_status()
-    for page in response.json().get("query",{}).get("pages",[]):
-        for info in page.get("imageinfo",[]):
-            url = info.get("thumburl") or info.get("url")
-            if not url or not url.startswith("https://upload.wikimedia.org/"):
-                continue
-            async with client.stream("GET",url) as image:
-                if image.status_code == 200 and image.headers.get("content-type","").startswith("image/"):
-                    return url
-    return None
 
-class BrandParser(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self.candidates = []
-    def handle_starttag(self, tag, attrs):
-        a = dict(attrs)
-        if tag == "img" and "logo" in (" ".join(a.get(k) or "" for k in ("alt","class","id","src"))).lower():
-            if a.get("src"):
-                self.candidates.append(a["src"])
-        if tag == "meta" and a.get("itemprop") == "logo" and a.get("content"):
-            self.candidates.append(a["content"])
-        if tag == "link" and a.get("itemprop") == "logo" and a.get("href"):
-            self.candidates.append(a["href"])
+EXTRACT = """() => {
+ const meta = k => document.querySelector('meta[property="'+k+'"],meta[name="'+k+'"]')?.content || '';
+ const candidates = [];
+ for (const el of document.querySelectorAll('img,meta[itemprop=logo],link[itemprop=logo]')) {
+   const url = el.currentSrc || el.src || el.content || el.href;
+   const label = [el.alt,el.id,el.getAttribute('class'),url].join(' ');
+   if (url && (/logo/i.test(label) || el.getAttribute('itemprop') === 'logo')) {
+     candidates.push({url,label,header:!!el.closest('header,[role=banner],nav')});
+   }
+ }
+ return {title:document.title,description:meta('description') || meta('og:description'),
+ site_name:meta('og:site_name'), candidates};
+}"""
 
-async def official_logo(client, website, key):
-    response = await client.get(website)
-    response.raise_for_status()
-    parser = BrandParser()
-    parser.feed(response.text[:2000000])
-    for candidate in dict.fromkeys(parser.candidates):
-        url = urljoin(str(response.url), candidate)
-        parsed = urlparse(url)
-        if parsed.scheme != "https" or parsed.username or parsed.password or parsed.port not in (None,443):
+async def collect(page, website, key, client):
+    response = await page.goto(website, wait_until="domcontentloaded", timeout=45000)
+    if response and response.status >= 400:
+        raise RuntimeError(f"Website HTTP {response.status}")
+    await page.wait_for_timeout(3500)
+    data = await page.evaluate(EXTRACT)
+    candidates = data.pop("candidates")
+    candidates.sort(key=lambda c: not c["header"])
+    print(f"{key}: title={data['title']!r}, candidates={len(candidates)}")
+    url = None
+    for candidate in candidates[:30]:
+        raw = candidate["url"]
+        if not raw.startswith("https://") or urlparse(raw).username:
             continue
-        # Only accept same-site assets or explicitly known public brand CDNs.
-        host = parsed.hostname or ""
-        base = urlparse(website).hostname.removeprefix("www.")
-        if not (host == base or host.endswith("." + base) or host.endswith(".flixcart.com") or host.endswith(".zeptocdn.com") or host.endswith(".grocerycloud.in") or host.endswith(".swiggy.com") or host.endswith(".media-amazon.com") or host.endswith(".myntra.com")):
+        if key == "flipkart" and "minutes" not in candidate["label"].lower():
             continue
-        if key == "flipkart" and "minutes" not in url.lower():
-            continue
+        print(f"  candidate: {raw}")
         try:
-            async with client.stream("GET",url) as image:
+            async with client.stream("GET",raw) as image:
                 if image.status_code == 200 and image.headers.get("content-type","").startswith("image/"):
-                    return url
+                    url = raw
+                    break
         except httpx.HTTPError:
             continue
-    return None
+    return data, url, page.url
 
 async def run(args):
     try:
@@ -83,64 +69,41 @@ async def run(args):
             await init_mongo()
             if database() is None:
                 raise RuntimeError("MongoDB unavailable")
-        overrides = json.load(open(args.logo_file, encoding='utf-8')) if args.logo_file else {}
-        if not isinstance(overrides, dict) or any(k not in {p[0] for p in PLATFORMS} or not isinstance(v, str) or not v.startswith('https://') for k,v in overrides.items()):
-            raise ValueError('Logo file must map known platform IDs to HTTPS URLs')
         missing = 0
-        async with httpx.AsyncClient(timeout=20, follow_redirects=False,
-                headers={"User-Agent":"FixMoney/1.0 (platform directory metadata)"}) as client:
-            for order,(key,name,website,categories,filename) in enumerate(PLATFORMS,1):
-                if args.category and args.category not in categories:
-                    continue
-                url = None
-                if args.apply and key not in overrides:
-                    existing = await database().platforms.find_one({'_id': key})
-                    if existing and existing.get('image_url'):
-                        print(f'{key}: existing logo retained')
+        async with async_playwright() as pw, httpx.AsyncClient(timeout=15, follow_redirects=False) as client:
+            browser = await pw.chromium.launch(headless=not args.headed)
+            try:
+                for order,(key,name,website,categories,_) in enumerate(PLATFORMS,1):
+                    if args.category and args.category not in categories:
                         continue
-                if key in overrides:
+                    if args.platform and args.platform != key:
+                        continue
+                    context = await browser.new_context()
                     try:
-                        async with client.stream('GET', overrides[key], follow_redirects=True) as image:
-                            if image.status_code == 200 and image.headers.get('content-type','').startswith('image/'):
-                                url = str(image.url)
-                    except httpx.HTTPError as exc:
-                        print(f'{key}: supplied logo failed: {type(exc).__name__}')
-                    if not url:
+                        page = await context.new_page()
+                        data,url,source = await collect(page,website,key,client)
+                        if args.apply:
+                            db = database()
+                            await db.platforms.update_one({"_id":key},{
+                                "$setOnInsert":{"name":name,"website_url":website,"enabled":True,
+                                                "display_order":order,"image_url":None},
+                                "$addToSet":{"categories":{"$each":categories}},
+                                "$set":{"website_metadata":data,"metadata_source":source,
+                                        "metadata_updated_at":datetime.now(timezone.utc)}},upsert=True)
+                            if url:
+                                await db.platforms.update_one({"_id":key,"image_url":{"$in":[None,""]}},
+                                    {"$set":{"image_url":url,"logo_source":"official_website_playwright",
+                                             "logo_source_page":source,"logo_updated_at":datetime.now(timezone.utc)}})
+                        print(f"{key}: {url or 'LOGO NOT FOUND'}")
+                        missing += int(not url)
+                    except (BrowserError,RuntimeError,ValueError) as exc:
                         missing += 1
-                        print(f'{key}: supplied logo not verified; unchanged')
-                        continue
-                try:
-                    if not url:
-                        url = await discover_logo(client,filename)
-                except (httpx.HTTPError,ValueError) as exc:
-                    print(f"{key}: logo lookup failed: {exc}")
-                source = "wikimedia_commons"
-                source_page = "https://commons.wikimedia.org/wiki/File:"+filename.replace(" ","_")
-                if key in overrides:
-                    source = "manual_verified_url"
-                    source_page = overrides[key]
-                if not url:
-                    try:
-                        url = await official_logo(client,website,key)
-                        source = "official_website"
-                        source_page = website
-                    except (httpx.HTTPError,ValueError) as exc:
-                        print(f"{key}: official website lookup failed: {exc}")
-                if not url:
-                    missing += 1
-                if args.apply:
-                    db = database()
-                    await db.platforms.update_one({"_id":key},{
-                        "$setOnInsert":{"name":name,"website_url":website,"enabled":True,
-                                        "display_order":order,"image_url":None},
-                        "$addToSet":{"categories":{"$each":categories}}},upsert=True)
-                    if url:
-                        await db.platforms.update_one({"_id":key} if key in overrides else {"_id":key,"image_url":{"$in":[None,""]}},
-                            {"$set":{"image_url":url,"logo_source":source,
-                                     "logo_source_page":source_page,
-                                     "logo_updated_at":datetime.now(timezone.utc)}})
-                print(f"{key}: {categories} | {url or 'LOGO NOT FOUND'} | {'upserted' if args.apply else 'preview'}")
-                await asyncio.sleep(1)
+                        print(f"{key}: {type(exc).__name__}: {exc}")
+                    finally:
+                        await context.close()
+                    await asyncio.sleep(1)
+            finally:
+                await browser.close()
         print(f"Finished; unresolved logo lookups: {missing}")
     finally:
         if args.apply:
@@ -150,5 +113,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apply",action="store_true")
     parser.add_argument("--category")
-    parser.add_argument("--logo-file", help="JSON mapping of platform IDs to manually reviewed HTTPS image URLs")
+    parser.add_argument("--platform",choices=[p[0] for p in PLATFORMS])
+    parser.add_argument("--headed",action="store_true")
     asyncio.run(run(parser.parse_args()))
