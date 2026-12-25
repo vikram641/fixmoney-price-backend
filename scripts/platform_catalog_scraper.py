@@ -3,6 +3,9 @@ import argparse
 import asyncio
 from datetime import datetime, timezone
 import httpx
+import json
+from html.parser import HTMLParser
+from urllib.parse import urljoin, urlparse
 from db.mongo import init_mongo, close_mongo, database
 
 # Curated platform identities; logo metadata is fetched, not guessed.
@@ -35,6 +38,45 @@ async def discover_logo(client, filename):
                     return url
     return None
 
+class BrandParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.candidates = []
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "img" and "logo" in (" ".join(a.get(k) or "" for k in ("alt","class","id","src"))).lower():
+            if a.get("src"):
+                self.candidates.append(a["src"])
+        if tag == "meta" and a.get("itemprop") == "logo" and a.get("content"):
+            self.candidates.append(a["content"])
+        if tag == "link" and a.get("itemprop") == "logo" and a.get("href"):
+            self.candidates.append(a["href"])
+
+async def official_logo(client, website, key):
+    response = await client.get(website)
+    response.raise_for_status()
+    parser = BrandParser()
+    parser.feed(response.text[:2000000])
+    for candidate in dict.fromkeys(parser.candidates):
+        url = urljoin(str(response.url), candidate)
+        parsed = urlparse(url)
+        if parsed.scheme != "https" or parsed.username or parsed.password or parsed.port not in (None,443):
+            continue
+        # Only accept same-site assets or explicitly known public brand CDNs.
+        host = parsed.hostname or ""
+        base = urlparse(website).hostname.removeprefix("www.")
+        if not (host == base or host.endswith("." + base) or host.endswith(".flixcart.com") or host.endswith(".zeptocdn.com") or host.endswith(".grocerycloud.in") or host.endswith(".swiggy.com") or host.endswith(".media-amazon.com") or host.endswith(".myntra.com")):
+            continue
+        if key == "flipkart" and "minutes" not in url.lower():
+            continue
+        try:
+            async with client.stream("GET",url) as image:
+                if image.status_code == 200 and image.headers.get("content-type","").startswith("image/"):
+                    return url
+        except httpx.HTTPError:
+            continue
+    return None
+
 async def run(args):
     try:
         if args.apply:
@@ -52,6 +94,15 @@ async def run(args):
                     url = await discover_logo(client,filename)
                 except (httpx.HTTPError,ValueError) as exc:
                     print(f"{key}: logo lookup failed: {exc}")
+                source = "wikimedia_commons"
+                source_page = "https://commons.wikimedia.org/wiki/File:"+filename.replace(" ","_")
+                if not url:
+                    try:
+                        url = await official_logo(client,website,key)
+                        source = "official_website"
+                        source_page = website
+                    except (httpx.HTTPError,ValueError) as exc:
+                        print(f"{key}: official website lookup failed: {exc}")
                 if not url:
                     missing += 1
                 if args.apply:
@@ -62,8 +113,8 @@ async def run(args):
                         "$addToSet":{"categories":{"$each":categories}}},upsert=True)
                     if url:
                         await db.platforms.update_one({"_id":key,"image_url":{"$in":[None,""]}},
-                            {"$set":{"image_url":url,"logo_source":"wikimedia_commons",
-                                     "logo_source_page":"https://commons.wikimedia.org/wiki/File:"+filename.replace(" ","_"),
+                            {"$set":{"image_url":url,"logo_source":source,
+                                     "logo_source_page":source_page,
                                      "logo_updated_at":datetime.now(timezone.utc)}})
                 print(f"{key}: {categories} | {url or 'LOGO NOT FOUND'} | {'upserted' if args.apply else 'preview'}")
                 await asyncio.sleep(1)
