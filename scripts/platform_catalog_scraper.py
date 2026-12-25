@@ -109,26 +109,36 @@ async def import_svg(args):
         for key,value in el.attrib.items():
             if key.split("}")[-1].lower().startswith("on") or key.split("}")[-1] in {"href","style"} or ("url(" in value and "url(#" not in value):
                 raise ValueError("Unsupported SVG attribute")
+    from PIL import Image
+    from io import BytesIO
+    print("Launching Chromium...", flush=True)
     async with async_playwright() as pw:
-        browser = await pw.chromium.launch()
+        browser = await pw.chromium.launch(timeout=20000)
         try:
             context = await browser.new_context(java_script_enabled=False, device_scale_factor=1)
-            await context.route("**/*",lambda route: route.abort())
+            async def block_request(route):
+                await route.abort()
+            await context.route("**/*",block_request)
             page = await context.new_page()
-            await page.set_content(ET.tostring(root,encoding="unicode").replace("ns0:","").replace("xmlns:ns0=","xmlns="))
-            svg = page.locator("svg")
-            box = await svg.bounding_box()
-            if not box or box["width"] <= 0 or box["height"] <= 0:
-                raise ValueError("Invalid SVG dimensions")
-            scale = min(512 / box["width"], 512 / box["height"])
-            await page.add_style_tag(content=f"svg {{ width: {box['width']*scale}px !important; height: {box['height']*scale}px !important; display:block; }} body {{ margin:0; }}")
-            png = await svg.screenshot(omit_background=True)
+            page.set_default_timeout(15000)
+            print("Rendering SVG...", flush=True)
+            await page.set_content(ET.tostring(root,encoding="unicode").replace("ns0:","").replace("xmlns:ns0=","xmlns="), wait_until="domcontentloaded", timeout=15000)
+            print("Capturing PNG...", flush=True)
+            png = await page.locator("svg").screenshot(omit_background=True, timeout=15000)
         finally:
-            await browser.close()
+            await asyncio.wait_for(browser.close(),timeout=15)
+    print("Resizing PNG...", flush=True)
+    with Image.open(BytesIO(png)) as image:
+        image.thumbnail((512,512), Image.Resampling.LANCZOS)
+        output = BytesIO()
+        image.save(output,format="PNG",optimize=True)
+        png = output.getvalue()
+        print(f"PNG dimensions: {image.width}x{image.height}",flush=True)
     if len(png)>500000:
         raise ValueError("PNG too large")
     try:
-        await init_mongo()
+        print("Connecting to MongoDB...", flush=True)
+        await asyncio.wait_for(init_mongo(), timeout=45)
         db = database()
         if db is None:
             raise RuntimeError("MongoDB unavailable")
