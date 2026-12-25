@@ -2,6 +2,7 @@
 import argparse
 import asyncio
 import json
+from pathlib import Path
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 from playwright.async_api import async_playwright, Error as BrowserError
@@ -33,17 +34,38 @@ EXTRACT = """() => {
      candidates.push({url,label,header:!!el.closest('header,[role=banner],nav')});
    }
  }
+ for (const el of document.querySelectorAll('header *,nav *,[role=banner] *,[class*=logo i],[id*=logo i]')) {
+   const bg = getComputedStyle(el).backgroundImage;
+   for (const match of bg.matchAll(/url\(["']?([^"')]+)["']?\)/g)) {
+     candidates.push({url:new URL(match[1],document.baseURI).href,label:'CSS '+(el.className?.baseVal || el.className || ''),header:true});
+   }
+ }
  return {title:document.title,description:meta('description') || meta('og:description'),
  site_name:meta('og:site_name'), candidates};
 }"""
 
 async def collect(page, website, key, client):
+    network = []
+    def on_response(response):
+        if response.request.resource_type == "image" and "logo" in response.url.lower():
+            network.append({"url":response.url,"label":"network logo","header":False})
+    page.on("response",on_response)
     response = await page.goto(website, wait_until="domcontentloaded", timeout=45000)
     if response and response.status >= 400:
         raise RuntimeError(f"Website HTTP {response.status}")
     await page.wait_for_timeout(3500)
     data = await page.evaluate(EXTRACT)
-    candidates = data.pop("candidates")
+    candidates = data.pop("candidates") + network
+    if key == "blinkit":
+        candidates = [c for c in candidates if "logo" in c["label"].lower() or "logo" in c["url"].lower()]
+    debug = Path("data/platform_logo_debug") / key
+    debug.mkdir(parents=True, exist_ok=True)
+    await page.screenshot(path=str(debug / "page.png"))
+    (debug / "page.html").write_text(await page.content(),encoding="utf-8")
+    svgs = await page.locator('header svg, nav svg, [role=banner] svg, a[href="/"] svg, [class*=logo i] svg').evaluate_all("(els) => els.slice(0,30).map(e => e.outerHTML)")
+    for i, svg in enumerate(svgs):
+        (debug / f"candidate_{i}.svg").write_text(svg,encoding="utf-8")
+    print(f"{key}: inline SVG candidates={len(svgs)}, debug={debug}")
     candidates.sort(key=lambda c: not c["header"])
     print(f"{key}: title={data['title']!r}, candidates={len(candidates)}")
     url = None
