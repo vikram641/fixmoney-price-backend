@@ -70,12 +70,17 @@ async def collect(page, website, key, client):
     print(f"{key}: inline SVG candidates={len(svgs)}, debug={debug}")
     candidates.sort(key=lambda c: not c["header"])
     print(f"{key}: title={data['title']!r}, candidates={len(candidates)}")
+    tokens = {"blinkit":["blinkit"],"zepto":["zepto","primary-logo"],"flipkart":["minutes"],"instamart":["instamart"],"amazon":["amazon"],"flipkart_marketplace":["flipkart"],"myntra":["myntra"],"ajio":["ajio"],"nykaa":["nykaa"],"croma":["croma"],"reliance_digital":["reliance-digital","reliance digital"]}
     url = None
     for candidate in candidates[:30]:
         raw = candidate["url"]
         if not raw.startswith("https://") or urlparse(raw).username:
             continue
-        if key == "flipkart" and "minutes" not in candidate["label"].lower():
+        label = candidate["label"].lower()
+        asset = urlparse(raw).path.lower()
+        if any(bad in asset for bad in ("youtube","studio-logo","kay-beauty","brands-logo","homepage-card-logo")):
+            continue
+        if not any(token in asset or token in label.replace(raw.lower(),"") for token in tokens[key]):
             continue
         print(f"  candidate: {raw}")
         try:
@@ -161,7 +166,7 @@ async def run(args):
                                 "$set":{"website_metadata":data,"metadata_source":source,
                                         "metadata_updated_at":datetime.now(timezone.utc)}},upsert=True)
                             if url:
-                                await db.platforms.update_one({"_id":key,"image_url":{"$in":[None,""]}},
+                                await db.platforms.update_one({"_id":key} if args.replace_logo else {"_id":key,"image_url":{"$in":[None,""]}},
                                     {"$set":{"image_url":url,"logo_source":"official_website_playwright",
                                              "logo_source_page":source,"logo_updated_at":datetime.now(timezone.utc)}})
                         print(f"{key}: {url or 'LOGO NOT FOUND'}")
@@ -186,4 +191,5 @@ if __name__ == "__main__":
     parser.add_argument("--platform",choices=[p[0] for p in PLATFORMS])
     parser.add_argument("--headed",action="store_true")
     parser.add_argument("--import-svg")
+    parser.add_argument("--replace-logo", action="store_true", help="Replace existing URL only when a new candidate passes checks")
     asyncio.run(run(parser.parse_args()))
