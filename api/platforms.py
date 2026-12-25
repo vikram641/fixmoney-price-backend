@@ -22,8 +22,11 @@ async def seed_platforms(db):
     for key, (name, website, order) in DEFAULTS.items():
         await db.platforms.update_one({"_id": key}, {"$setOnInsert": {
             "name": name, "website_url": website, "image_url": None,
-            "enabled": True, "display_order": order,
+            "enabled": True, "display_order": order, "categories": ["10_min_delivery"],
         }}, upsert=True)
+        # Backfill existing records without overwriting administrator-managed arrays.
+        await db.platforms.update_one({"_id": key, "categories": {"$exists": False}},
+                                      {"$set": {"categories": ["10_min_delivery"]}})
 
 class LogoParser(HTMLParser):
     def __init__(self):
@@ -87,7 +90,8 @@ async def refresh_platform_logos(db):
 
 @router.get("")
 async def platforms(pin: str = Query(pattern=r"^[0-9]{6}$"),
-                    lat: float = Query(ge=-90, le=90), lon: float = Query(ge=-180, le=180)):
+                    lat: float = Query(ge=-90, le=90), lon: float = Query(ge=-180, le=180),
+                    category: str | None = Query(None, min_length=1, max_length=64, pattern=r"^[a-z0-9_]+$")):
     db = database()
     if db is None:
         raise HTTPException(503, "Catalog unavailable")
@@ -95,10 +99,14 @@ async def platforms(pin: str = Query(pattern=r"^[0-9]{6}$"),
     if not access["service_available"]:
         return {**access, "platforms": [], "total_platforms": 0}
     try:
-        rows = await db.platforms.find({"_id": {"$in": access["available_platforms"]}, "enabled": True}).sort([("display_order", 1), ("_id", 1)]).to_list(length=50)
+        filters = {"_id": {"$in": access["available_platforms"]}, "enabled": True}
+        if category is not None:
+            filters["categories"] = category
+        rows = await db.platforms.find(filters).sort([("display_order", 1), ("_id", 1)]).to_list(length=50)
     except PyMongoError:
         raise HTTPException(503, "Platform directory unavailable")
     items = [{"platform": r["_id"], "name": r["name"], "image_url": r.get("image_url"),
-              "website_url": r.get("website_url"), "display_order": r.get("display_order", 0)}
+              "website_url": r.get("website_url"), "display_order": r.get("display_order", 0),
+              "categories": r.get("categories", [])}
              for r in rows]
     return {**access, "platforms": items, "total_platforms": len(items)}
