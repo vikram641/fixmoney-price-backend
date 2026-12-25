@@ -2,6 +2,8 @@
 import argparse
 import asyncio
 import json
+import os
+from xml.etree import ElementTree as ET
 from pathlib import Path
 from datetime import datetime, timezone
 from urllib.parse import urlparse
@@ -85,7 +87,53 @@ async def collect(page, website, key, client):
             continue
     return data, url, page.url
 
+async def import_svg(args):
+    if not args.platform or not args.apply:
+        raise ValueError("--import-svg requires --platform and --apply")
+    base = os.environ.get("PLATFORM_IMAGE_BASE_URL", "").rstrip("/")
+    if not base.startswith(("https://", "http://127.0.0.1:", "http://localhost:")):
+        raise ValueError("Set PLATFORM_IMAGE_BASE_URL to your backend URL")
+    raw = Path(args.import_svg).read_bytes()
+    if len(raw) > 100000:
+        raise ValueError("SVG too large")
+    root = ET.fromstring(raw)
+    allowed = {"svg","g","path","rect","circle","ellipse","polygon","polyline","line","defs","clipPath","linearGradient","radialGradient","stop","title","desc"}
+    for el in root.iter():
+        if el.tag.split("}")[-1] not in allowed:
+            raise ValueError("Unsupported SVG element")
+        for key,value in el.attrib.items():
+            if key.split("}")[-1].lower().startswith("on") or key.split("}")[-1] in {"href","style"} or ("url(" in value and "url(#" not in value):
+                raise ValueError("Unsupported SVG attribute")
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch()
+        try:
+            context = await browser.new_context(java_script_enabled=False, device_scale_factor=3)
+            await context.route("**/*",lambda route: route.abort())
+            page = await context.new_page()
+            await page.set_content(ET.tostring(root,encoding="unicode").replace("ns0:","").replace("xmlns:ns0=","xmlns="))
+            png = await page.locator("svg").screenshot(omit_background=True)
+        finally:
+            await browser.close()
+    if len(png)>500000:
+        raise ValueError("PNG too large")
+    try:
+        await init_mongo()
+        db = database()
+        if db is None:
+            raise RuntimeError("MongoDB unavailable")
+        result = await db.platforms.update_one({"_id":args.platform},{"$set":{
+            "logo_png":png,"image_url":base+"/v1/platforms/"+args.platform+"/logo",
+            "logo_source":"reviewed_official_svg","logo_updated_at":datetime.now(timezone.utc)}})
+        if not result.matched_count:
+            raise RuntimeError("Platform record not found")
+        print(f"{args.platform}: stored PNG ({len(png)} bytes)")
+    finally:
+        await close_mongo()
+
 async def run(args):
+    if args.import_svg:
+        await import_svg(args)
+        return
     try:
         if args.apply:
             await init_mongo()
@@ -137,4 +185,5 @@ if __name__ == "__main__":
     parser.add_argument("--category")
     parser.add_argument("--platform",choices=[p[0] for p in PLATFORMS])
     parser.add_argument("--headed",action="store_true")
+    parser.add_argument("--import-svg")
     asyncio.run(run(parser.parse_args()))
