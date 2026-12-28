@@ -1,5 +1,7 @@
 """Bounded location-specific coverage pilot. Dry run by default; no direct catalog writes."""
 import argparse
+import re
+from collections import defaultdict
 import hashlib
 import json
 import sqlite3
@@ -49,6 +51,26 @@ def plan(db, allowed):
     return jobs
 
 
+def short_query(query, sig):
+    brand = sig[0]
+    types = ("baby shampoo", "shampoo", "conditioner", "body wash", "face wash",
+             "toothpaste", "milk", "curd", "paneer", "butter", "ghee", "rice",
+             "atta", "biscuits", "chips", "coffee", "tea", "detergent", "soap")
+    kind = next((t for t in types if re.search(r"\b"+re.escape(t)+r"\b", query.lower())), None)
+    return (brand + " " + kind) if kind else query
+
+
+def coverage(db, platform):
+    ids = {r["listing_id"] for r in db.latest_prices.find({**LOCATION, "platform":platform},{"listing_id":1})}
+    found = defaultdict(list)
+    for row in db.platform_listings.find({"platform":platform},{"name":1,"brand":1,"quantity":1}):
+        if row["_id"] in ids:
+            sig = signature(row)
+            if sig:
+                found[sig].append(row["_id"])
+    return found
+
+
 def run(a):
     if settings.production_mode or not settings.mongodb_uri:
         raise RuntimeError("Configured non-production environment required")
@@ -61,58 +83,106 @@ def run(a):
         allowed = SUPPORTED.intersection(location_platforms(city, loc))
         jobs = plan(db, allowed)
         emit(status="PLAN", missing_jobs=len(jobs), platforms=sorted(allowed), apply=a.apply)
+        batches = defaultdict(list)
+        for key, query, platform, sig in jobs:
+            batches[(platform, short_query(query,sig))].append((key,query,sig))
+        emit(status="BULK_PLAN", search_batches=len(batches))
         if not a.apply:
-            for _, query, platform, _ in jobs[:a.limit]:
-                emit(query=query, platform=platform)
+            for (platform, query), targets in list(batches.items())[:a.limit]:
+                emit(query=query, platform=platform, targets=len(targets))
             return
         Path("data").mkdir(exist_ok=True)
         scope = hashlib.sha256((settings.mongodb_uri+"|"+settings.mongodb_database).encode()).hexdigest()[:16]
         lock = sqlite3.connect("data/coverage-lock.sqlite3", timeout=0)
-        state = sqlite3.connect(f"data/coverage-{scope}.sqlite3")
+        state = sqlite3.connect(f"data/coverage-v2-{scope}.sqlite3")
         try:
             lock.execute("BEGIN IMMEDIATE")
             state.execute("CREATE TABLE IF NOT EXISTS attempts (key TEXT PRIMARY KEY, next_at REAL)")
             state.commit()
-            count = 0
+            count = matched = 0
             deadline = time.monotonic() + a.max_minutes * 60
-            for key, query, platform, sig in jobs:
-                if count >= a.limit or time.monotonic() + 180 >= deadline:
+            blocked = set()
+            for (platform, query), targets in batches.items():
+                if count >= a.limit or time.monotonic()+180 >= deadline:
                     break
-                prior = state.execute("SELECT next_at FROM attempts WHERE key=?", (key,)).fetchone()
+                if platform in blocked:
+                    continue
+                batch_key = hashlib.sha256(repr((platform,query)).encode()).hexdigest()
+                prior = state.execute("SELECT next_at FROM attempts WHERE key=?", (batch_key,)).fetchone()
                 if prior and prior[0] > time.time():
                     continue
-                cfg = db.system_configs.find_one({"_id": "collection_engine"}) or {}
-                stats = db.command("dbStats")
-                if cfg.get("enabled") is False or stats.get("storageSize",0)+stats.get("indexSize",0) >= a.storage_limit_mib*1024**2:
-                    emit(status="COLLECTION_OR_STORAGE_STOP")
-                    break
-                if psutil.virtual_memory().percent >= min(80,float(cfg.get("ram_threshold",80))) or psutil.cpu_percent(interval=.5) >= min(75,float(cfg.get("cpu_threshold",75))):
-                    emit(status="LOAD_PAUSED")
-                    break
-                payload = {**LOCATION, "query": query, "platforms": [platform]}
-                req = Request("http://127.0.0.1:8085/search", data=json.dumps(payload).encode(), headers={"Content-Type":"application/json"}, method="POST")
-                count += 1
-                emit(status="STARTING", query=query, platform=platform)
-                try:
-                    with urlopen(req, timeout=180) as response:
-                        result = json.load(response)
-                except (OSError, ValueError) as exc:
-                    emit(status="REQUEST_STOP", error=type(exc).__name__, http_status=getattr(exc,"code",None))
-                    break
-                status = next((x["status"] for x in result.get("platform_statuses",[]) if x["platform"]==platform),"UNKNOWN")
-                if status not in ("SUCCESS","EMPTY_OR_UNAVAILABLE"):
-                    emit(status="PLATFORM_STOP", platform_status=status)
-                    break
-                # Verify against persisted exact-location observations, not just response.
-                candidates = [r for r in db.platform_listings.find({"platform":platform}, {"name":1,"brand":1,"quantity":1}) if signature(r)==sig]
-                matches = [r for r in candidates if db.latest_prices.find_one({**LOCATION,"listing_id":r["_id"]},{"_id":1})]
-                outcome = "MATCHED" if len(matches)==1 else "AMBIGUOUS" if matches else "NOT_FOUND"
-                cooldown = 3600 if result.get("cached") else 86400
-                state.execute("INSERT OR REPLACE INTO attempts VALUES (?,?)",(key,time.time()+cooldown))
+                before = coverage(db,platform)
+                targets = [t for t in targets if not before.get(t[2])]
+                if not targets:
+                    continue
+                result = None
+                for attempt in range(3):
+                    if count >= a.limit or time.monotonic()+180 >= deadline:
+                        break
+                    while True:
+                        cfg = db.system_configs.find_one({"_id":"collection_engine"}) or {}
+                        stats = db.command("dbStats")
+                        if cfg.get("enabled") is False or stats.get("storageSize",0)+stats.get("indexSize",0) >= a.storage_limit_mib*1024**2:
+                            emit(status="COLLECTION_OR_STORAGE_STOP", requests=count, matched=matched)
+                            return
+                        ram, cpu = psutil.virtual_memory().percent, psutil.cpu_percent(interval=.5)
+                        if ram < min(80,float(cfg.get("ram_threshold",80))) and cpu < min(75,float(cfg.get("cpu_threshold",75))):
+                            break
+                        emit(status="LOAD_PAUSED", ram=ram,cpu=cpu)
+                        if time.monotonic()+210 >= deadline:
+                            emit(status="TIME_BUDGET",requests=count,matched=matched)
+                            return
+                        time.sleep(30)
+                    payload = {**LOCATION,"query":query,"platforms":[platform]}
+                    req = Request("http://127.0.0.1:8085/search",data=json.dumps(payload).encode(),headers={"Content-Type":"application/json"},method="POST")
+                    count += 1
+                    emit(status="STARTING",query=query,platform=platform,targets=len(targets),attempt=attempt+1)
+                    wait = max(a.delay,60*2**attempt)
+                    try:
+                        with urlopen(req,timeout=180) as response:
+                            data = json.load(response)
+                        info = next((x for x in data.get("platform_statuses",[]) if x["platform"]==platform),{})
+                        status = info.get("status","UNKNOWN")
+                        emit(status="SCRAPE_RESULT",platform=platform,platform_status=status,extracted=info.get("product_count"),groups=data.get("total_groups"),cached=data.get("cached"))
+                        if status in ("SUCCESS","EMPTY_OR_UNAVAILABLE"):
+                            result = data
+                            break
+                        if status not in ("TIMEOUT","ERROR","RATE_LIMITED"):
+                            blocked.add(platform)
+                            break
+                        if status == "RATE_LIMITED":
+                            wait = max(wait,300)
+                    except HTTPError as exc:
+                        emit(status="HTTP_ERROR",http_status=exc.code)
+                        if exc.code not in (429,503):
+                            blocked.add(platform)
+                            break
+                        retry = exc.headers.get("Retry-After","")
+                        if retry.isdigit():
+                            wait = max(wait,int(retry))
+                        elif exc.code == 429:
+                            wait = max(wait,300)
+                    except (OSError,ValueError) as exc:
+                        emit(status="REQUEST_ERROR",error=type(exc).__name__)
+                    if attempt < 2 and count < a.limit and time.monotonic()+wait+180 < deadline:
+                        emit(status="RETRY_WAIT",seconds=wait)
+                        time.sleep(wait)
+                    else:
+                        break
+                if result is None:
+                    blocked.add(platform)
+                    emit(status="DEFERRED",platform=platform,query=query)
+                    continue
+                after = coverage(db,platform)
+                hits = sum(len(after.get(sig,[]))==1 for _,_,sig in targets)
+                ambiguous = sum(len(after.get(sig,[]))>1 for _,_,sig in targets)
+                matched += hits
+                emit(status="BULK_RESULT",query=query,platform=platform,matched=hits,ambiguous=ambiguous,not_found=len(targets)-hits-ambiguous)
+                state.execute("INSERT OR REPLACE INTO attempts VALUES (?,?)",(batch_key,time.time()+(3600 if result.get("cached") else 86400)))
                 state.commit()
-                emit(status=outcome, query=query, platform=platform, cached=result.get("cached"), matches=len(matches))
-                time.sleep(a.delay)
-            emit(status="BATCH_END", requests=count)
+                if time.monotonic()+a.delay < deadline:
+                    time.sleep(a.delay)
+            emit(status="BATCH_END",requests=count,matched=matched,deferred_platforms=sorted(blocked))
         finally:
             state.close()
             lock.close()
